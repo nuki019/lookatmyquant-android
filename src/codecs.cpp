@@ -26,6 +26,7 @@ QuantFmt parse_quant_fmt(const std::string& name) {
     if (name == "lm8")     return QuantFmt::LM8;
     if (name == "nvfp4r" || name == "nvfp4") return QuantFmt::NVFP4R;
     if (name == "fp16" || name == "bf16")    return QuantFmt::FP16;
+    if (name == "q4_0")                      return QuantFmt::Q4_0;
     if (name == "mean")    return QuantFmt::MEAN;
     if (name == "zero")    return QuantFmt::ZERO;
     return QuantFmt::UNKNOWN;
@@ -49,6 +50,7 @@ std::string quant_fmt_name(QuantFmt fmt) {
         case QuantFmt::LM8:     return "lm8";
         case QuantFmt::NVFP4R:  return "nvfp4r";
         case QuantFmt::FP16:    return "fp16";
+        case QuantFmt::Q4_0:    return "q4_0";
         case QuantFmt::MEAN:    return "mean";
         case QuantFmt::ZERO:    return "zero";
         default:                return "unknown";
@@ -391,6 +393,47 @@ void compute_qwen4_ngram_ids(
                 if (r < 0) r += d;
                 out_ids[ti * total_heads + static_cast<size_t>(hh)] = r + heads_offsets[hh];
             }
+        }
+    }
+}
+
+void quantize_row_q4_0(const float* row, uint32_t cols, uint8_t* out_codes, uint16_t* out_scales_f16) {
+    const uint32_t nb = cols / 32;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float* src = row + static_cast<size_t>(b) * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            float a = std::fabs(src[i]);
+            if (a > amax) amax = a;
+        }
+        // Symmetric Q4_0: int4 in [-8, +7], stored as uint4 [0..15] = q + 8
+        const float d = amax / 7.0f;
+        const uint16_t dh = f32_to_fp16(d);
+        const float d_eff = fp16_to_f32(dh);
+        const float id = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+        out_scales_f16[b] = dh;
+
+        uint8_t* dst = out_codes + static_cast<size_t>(b) * 16;
+        for (int i = 0; i < 16; ++i) {
+            int q0 = static_cast<int>(std::lrintf(src[i] * id)) + 8;
+            int q1 = static_cast<int>(std::lrintf(src[i + 16] * id)) + 8;
+            q0 = std::max(0, std::min(15, q0));
+            q1 = std::max(0, std::min(15, q1));
+            dst[i] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+        }
+    }
+}
+
+void decode_q4_0_row(const uint8_t* row_codes, const uint16_t* row_scales_f16, uint32_t cols, float* out) {
+    const uint32_t nb = cols / 32;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float d = fp16_to_f32(row_scales_f16[b]);
+        const uint8_t* src = row_codes + static_cast<size_t>(b) * 16;
+        float* dst = out + static_cast<size_t>(b) * 32;
+        for (int i = 0; i < 16; ++i) {
+            uint8_t v = src[i];
+            dst[i]      = static_cast<float>(static_cast<int>(v & 0x0F) - 8) * d;
+            dst[i + 16] = static_cast<float>(static_cast<int>(v >> 4) - 8) * d;
         }
     }
 }

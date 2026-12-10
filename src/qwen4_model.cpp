@@ -112,6 +112,7 @@ size_t format_row_stride_bytes(QuantFmt fmt, uint32_t cols) {
     if (fmt == QuantFmt::LM6) return (3 * cols) / 4;
     if (fmt == QuantFmt::LM5) return (5 * cols) / 8;
     if (fmt == QuantFmt::NVFP4R) return cols / 2;
+    if (fmt == QuantFmt::Q4_0)   return cols / 2;
     if (fmt == QuantFmt::FP16) return cols * 2;
     return 0;
 }
@@ -214,6 +215,10 @@ void Qwen4Model::load_packed_linear(
         const auto& tm = st.meta(prefix + "dense");
         out.view.dense_u16 = reinterpret_cast<const uint16_t*>(st.data_ptr(prefix + "dense"));
         out.view.dense_dtype = tm.dtype;
+    } else if (out.view.fmt == QuantFmt::Q4_0) {
+        out.view.codes = st.data_ptr(prefix + "codes");
+        out.view.codes_bytes = static_cast<size_t>(st.meta(prefix + "codes").nbytes);
+        out.view.scales_f16 = reinterpret_cast<const uint16_t*>(st.data_ptr(prefix + "block_scales"));
     } else if (out.view.fmt == QuantFmt::NVFP4R) {
         out.view.codes = st.data_ptr(prefix + "codes");
         out.view.codes_bytes = static_cast<size_t>(st.meta(prefix + "codes").nbytes);
@@ -251,8 +256,9 @@ void Qwen4Model::load_packed_linear(
         }
     }
 
-    // Optional Stage-4 row_scale & LoRA adapters from steering.safetensors
-    if (layer_idx >= 0 && !sub.empty()) {
+    // Optional Stage-4 row_scale & LoRA adapters from steering.safetensors (skip if already fused into Q4_0!)
+    bool fused_adapters = lin_meta.contains("fused_adapters") && lin_meta.at("fused_adapters").as_bool(false);
+    if (!fused_adapters && layer_idx >= 0 && !sub.empty()) {
         std::string rs_key = "stage4_row_scale." + std::to_string(layer_idx) + "." + sub;
         if (steering_st_.contains(rs_key)) {
             out.row_scale_owned = steering_st_.read_f32(rs_key);
@@ -430,7 +436,9 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
         load_lin("mlp.shared_expert.down_proj", lw.shared_down_proj);
 
         // Routed experts
-        lw.exp_gu_s_in = lw.packed_st.read_f32("exp.gu.s_in");
+        if (lw.packed_st.contains("exp.gu.s_in")) {
+            lw.exp_gu_s_in = lw.packed_st.read_f32("exp.gu.s_in");
+        }
         lw.exp_gu_fmt  = lw.packed_st.read_u8("exp.gu.fmt");
         lw.exp_dn_fmt  = lw.packed_st.read_u8("exp.dn.fmt");
         lw.exp_gu_slot = lw.packed_st.read_i32(lw.packed_st.contains("exp.gu.hot_slot") ? "exp.gu.hot_slot" : "exp.gu.slot");
@@ -471,7 +479,10 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                 slab.codes_row_stride = format_row_stride_bytes(fmt, cols);
                 slab.codes_expert_stride = slab.codes_row_stride * rows;
 
-                if (fmt == QuantFmt::NVFP4R) {
+                if (fmt == QuantFmt::Q4_0) {
+                    slab.scales_f16 = reinterpret_cast<const uint16_t*>(lw.packed_st.data_ptr(pfx + "block_scales"));
+                    slab.scales_expert_stride = static_cast<size_t>(rows) * (cols / 32);
+                } else if (fmt == QuantFmt::NVFP4R) {
                     slab.block_scales = lw.packed_st.data_ptr(pfx + "block_scales");
                     slab.bscales_expert_stride = static_cast<size_t>(rows) * (cols / 16);
                     slab.outer = reinterpret_cast<const float*>(lw.packed_st.data_ptr(pfx + "outer"));
@@ -562,6 +573,30 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
 
     logits_.resize(cfg_.vocab_size);
     reset_state();
+
+#if defined(__ANDROID__) && defined(_OPENMP)
+    // Q4_0 sdot scales best to 6 performance cores (measured 27.3 GB/s on Dimensity 9400)
+    if (!std::getenv("OMP_NUM_THREADS") && !layers_.empty() &&
+        layers_[0].attn_hc_down.view.fmt == QuantFmt::Q4_0 && omp_get_max_threads() >= 6) {
+        omp_set_num_threads(6);
+        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpus >= 6 && ncpus <= 64) {
+            std::vector<std::pair<long, int>> freqs;
+            for (int c = 0; c < static_cast<int>(ncpus); ++c) {
+                std::ifstream ifs("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+                long f = 0;
+                if (ifs >> f) freqs.emplace_back(f, c);
+            }
+            if (freqs.size() >= 6) {
+                std::sort(freqs.begin(), freqs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                for (int i = 0; i < 6; ++i) CPU_SET(freqs[static_cast<size_t>(i)].second, &mask);
+                ::sched_setaffinity(0, sizeof(mask), &mask);
+            }
+        }
+    }
+#endif
     return true;
 }
 
@@ -1031,10 +1066,13 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
         for (uint32_t k = 0; k < K; ++k) topw[k] /= wsum;
     }
 
-    // 2. Shared input rotation xr_gu = RHT_in(x, exp.gu.s_in) once per token
-    std::vector<float> xr_gu(H);
-    for (uint32_t d = 0; d < H; ++d) xr_gu[d] = x[d] * lw.exp_gu_s_in[d];
-    fwht_pow2_inplace(xr_gu.data(), H);
+    // 2. Shared input rotation xr_gu = RHT_in(x, exp.gu.s_in) once per token (skipped for pure Q4_0!)
+    std::vector<float> xr_gu;
+    if (!lw.exp_gu_s_in.empty()) {
+        xr_gu.resize(H);
+        for (uint32_t d = 0; d < H; ++d) xr_gu[d] = x[d] * lw.exp_gu_s_in[d];
+        fwht_pow2_inplace(xr_gu.data(), H);
+    }
 
     auto resolve_lut = [&](const std::unordered_map<uint8_t, std::vector<float>>& ov, QuantFmt fmt) -> const float* {
         auto it = ov.find(static_cast<uint8_t>(fmt));
@@ -1082,7 +1120,10 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 const auto& gs = lw.gu_slabs.at(static_cast<uint8_t>(gu_fmt));
                 gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
                 gu_v.lut   = gs.lut;
-                if (gu_fmt == QuantFmt::NVFP4R) {
+                if (gu_fmt == QuantFmt::Q4_0) {
+                    gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
+                    gu_v.x_is_prerotated = false;
+                } else if (gu_fmt == QuantFmt::NVFP4R) {
                     gu_v.block_scales = gs.block_scales + static_cast<size_t>(slot) * gs.bscales_expert_stride;
                     gu_v.outer = gs.outer[slot];
                     gu_v.s_blk = gs.s_blk ? (gs.s_blk + static_cast<size_t>(slot) * 16) : nullptr;
@@ -1100,7 +1141,10 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             } else {
                 gu_v.codes = cblob->ptr("gu", "codes");
                 gu_v.lut   = resolve_lut(lw.lut_overrides_gu, gu_fmt);
-                if (gu_fmt == QuantFmt::NVFP4R) {
+                if (gu_fmt == QuantFmt::Q4_0) {
+                    gu_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("gu", "block_scales"));
+                    gu_v.x_is_prerotated = false;
+                } else if (gu_fmt == QuantFmt::NVFP4R) {
                     gu_v.block_scales = cblob->ptr("gu", "block_scales");
                     gu_v.outer = *reinterpret_cast<const float*>(cblob->ptr("gu", "outer"));
                     gu_v.s_blk = reinterpret_cast<const float*>(cblob->ptr("gu", "s_blk"));
@@ -1119,7 +1163,7 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                     }
                 }
             }
-            cpu_be->packed_gemv(gu_v, (gu_fmt == QuantFmt::NVFP4R) ? x.data() : xr_gu.data(), gu_out.data());
+            cpu_be->packed_gemv(gu_v, (gu_fmt == QuantFmt::NVFP4R || gu_fmt == QuantFmt::Q4_0) ? x.data() : xr_gu.data(), gu_out.data());
 
             // SwiGLU in L1 cache
             std::vector<float> mid(I);
@@ -1135,7 +1179,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 int32_t dslot = lw.exp_dn_slot[e];
                 dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
                 dn_v.lut   = ds.lut;
-                if (dn_fmt == QuantFmt::NVFP4R) {
+                if (dn_fmt == QuantFmt::Q4_0) {
+                    dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
+                } else if (dn_fmt == QuantFmt::NVFP4R) {
                     dn_v.block_scales = ds.block_scales + static_cast<size_t>(dslot) * ds.bscales_expert_stride;
                     dn_v.outer = ds.outer[dslot];
                     dn_v.s_blk = ds.s_blk ? (ds.s_blk + static_cast<size_t>(dslot) * 16) : nullptr;
@@ -1156,7 +1202,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             } else {
                 dn_v.codes = cblob->ptr("dn", "codes");
                 dn_v.lut   = resolve_lut(lw.lut_overrides_dn, dn_fmt);
-                if (dn_fmt == QuantFmt::NVFP4R) {
+                if (dn_fmt == QuantFmt::Q4_0) {
+                    dn_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("dn", "block_scales"));
+                } else if (dn_fmt == QuantFmt::NVFP4R) {
                     dn_v.block_scales = cblob->ptr("dn", "block_scales");
                     dn_v.outer = *reinterpret_cast<const float*>(cblob->ptr("dn", "outer"));
                     dn_v.s_blk = reinterpret_cast<const float*>(cblob->ptr("dn", "s_blk"));
@@ -1227,7 +1275,10 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             const auto& gs = lw.gu_slabs.at(static_cast<uint8_t>(gu_fmt));
             gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
             gu_v.lut   = gs.lut;
-            if (gu_fmt == QuantFmt::NVFP4R) {
+            if (gu_fmt == QuantFmt::Q4_0) {
+                gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
+                gu_v.x_is_prerotated = false;
+            } else if (gu_fmt == QuantFmt::NVFP4R) {
                 gu_v.block_scales = gs.block_scales + static_cast<size_t>(slot) * gs.bscales_expert_stride;
                 gu_v.outer = gs.outer[slot];
                 gu_v.s_blk = gs.s_blk ? (gs.s_blk + static_cast<size_t>(slot) * 16) : nullptr;
@@ -1246,7 +1297,10 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             gu_v.is_transient = true;
             gu_v.codes = cold_blobs[k]->ptr("gu", "codes");
             gu_v.lut   = resolve_lut(lw.lut_overrides_gu, gu_fmt);
-            if (gu_fmt == QuantFmt::NVFP4R) {
+            if (gu_fmt == QuantFmt::Q4_0) {
+                gu_v.scales_f16 = reinterpret_cast<const uint16_t*>(cold_blobs[k]->ptr("gu", "block_scales"));
+                gu_v.x_is_prerotated = false;
+            } else if (gu_fmt == QuantFmt::NVFP4R) {
                 gu_v.block_scales = cold_blobs[k]->ptr("gu", "block_scales");
                 gu_v.outer = *reinterpret_cast<const float*>(cold_blobs[k]->ptr("gu", "outer"));
                 gu_v.s_blk = reinterpret_cast<const float*>(cold_blobs[k]->ptr("gu", "s_blk"));
@@ -1265,7 +1319,7 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 }
             }
         }
-        backend_->packed_gemv(gu_v, (gu_fmt == QuantFmt::NVFP4R) ? x.data() : xr_gu.data(), gu_outs[k].data());
+        backend_->packed_gemv(gu_v, (gu_fmt == QuantFmt::NVFP4R || gu_fmt == QuantFmt::Q4_0) ? x.data() : xr_gu.data(), gu_outs[k].data());
     }
     backend_->flush_batch();
 
@@ -1296,7 +1350,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             int32_t dslot = lw.exp_dn_slot[e];
             dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
             dn_v.lut   = ds.lut;
-            if (dn_fmt == QuantFmt::NVFP4R) {
+            if (dn_fmt == QuantFmt::Q4_0) {
+                dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
+            } else if (dn_fmt == QuantFmt::NVFP4R) {
                 dn_v.block_scales = ds.block_scales + static_cast<size_t>(dslot) * ds.bscales_expert_stride;
                 dn_v.outer = ds.outer[dslot];
                 dn_v.s_blk = ds.s_blk ? (ds.s_blk + static_cast<size_t>(dslot) * 16) : nullptr;
@@ -1318,7 +1374,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             dn_v.is_transient = true;
             dn_v.codes = cold_blobs[k]->ptr("dn", "codes");
             dn_v.lut   = resolve_lut(lw.lut_overrides_dn, dn_fmt);
-            if (dn_fmt == QuantFmt::NVFP4R) {
+            if (dn_fmt == QuantFmt::Q4_0) {
+                dn_v.scales_f16 = reinterpret_cast<const uint16_t*>(cold_blobs[k]->ptr("dn", "block_scales"));
+            } else if (dn_fmt == QuantFmt::NVFP4R) {
                 dn_v.block_scales = cold_blobs[k]->ptr("dn", "block_scales");
                 dn_v.outer = *reinterpret_cast<const float*>(cold_blobs[k]->ptr("dn", "outer"));
                 dn_v.s_blk = reinterpret_cast<const float*>(cold_blobs[k]->ptr("dn", "s_blk"));

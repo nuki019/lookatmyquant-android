@@ -1,0 +1,109 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Zero-LUT Vulkan 1.1 Q4_0 GEMV (group=32 symmetric INT4 + FP16 block scale):
+// - 64 threads/WG, 4 output rows/WG (x[] loaded ONCE and reused 4x)
+// - Zero LUT gathers, zero FWHT, zero shared-memory LUT overhead -> full GPU DRAM bandwidth!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer CodesBuf  { uint codes[]; };  // uint8[rows, cols/2] as uint32
+layout(set = 0, binding = 1) readonly buffer ScalesBuf { uint scales[]; }; // fp16[rows, cols/32] as uint32 (2 fp16/uint)
+layout(set = 0, binding = 2) readonly buffer DummyBuf  { float dummy[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+shared float sred[4][8];
+
+float read_f16_scale(uint idx) {
+    vec2 v = unpackHalf2x16(scales[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? v.x : v.y;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) return;
+
+    uint last_r = pc.rows - 1u;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, last_r);
+    uint r2 = min(row0 + 2u, last_r);
+    uint r3 = min(row0 + 3u, last_r);
+
+    uint nb = pc.cols >> 5u; // blocks of 32 weights
+    uint q_stride_w = nb << 2u; // 4 uint32 words (16 bytes) per block
+    uint b0 = r0 * q_stride_w, b1 = r1 * q_stride_w, b2 = r2 * q_stride_w, b3 = r3 * q_stride_w;
+    uint s0 = r0 * nb, s1 = r1 * nb, s2 = r2 * nb, s3 = r3 * nb;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    for (uint blk = lane; blk < nb; blk += 64u) {
+        uint xb = blk << 5u;
+        uint qoff = blk << 2u;
+
+        // Load 32 floats of x once into 8 vec4 registers? Keep register pressure low: 4 words (8+8 weights per word)
+        float xlo[16], xhi[16];
+        for (uint i = 0u; i < 16u; ++i) {
+            xlo[i] = x[xb + i];
+            xhi[i] = x[xb + 16u + i];
+        }
+
+        #define Q4_ROW(B, S, ACC) { \
+            float sc = read_f16_scale((S) + blk); \
+            float bsum = 0.0; \
+            for (uint w = 0u; w < 4u; ++w) { \
+                uint v = codes[(B) + qoff + w]; \
+                uint i = w << 2u; \
+                bsum += (float(v & 15u) - 8.0) * xlo[i]           + (float((v >> 4u) & 15u) - 8.0) * xhi[i]; \
+                bsum += (float((v >> 8u) & 15u) - 8.0) * xlo[i+1] + (float((v >> 12u) & 15u) - 8.0) * xhi[i+1]; \
+                bsum += (float((v >> 16u) & 15u) - 8.0) * xlo[i+2]+ (float((v >> 20u) & 15u) - 8.0) * xhi[i+2]; \
+                bsum += (float((v >> 24u) & 15u) - 8.0) * xlo[i+3]+ (float((v >> 28u) & 15u) - 8.0) * xhi[i+3]; \
+            } \
+            ACC += bsum * sc; \
+        }
+        Q4_ROW(b0, s0, acc0);
+        Q4_ROW(b1, s1, acc1);
+        Q4_ROW(b2, s2, acc2);
+        Q4_ROW(b3, s3, acc3);
+        #undef Q4_ROW
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u) {
+            y[r0] = acc0;
+            if (row0 + 1u < pc.rows) y[row0 + 1u] = acc1;
+            if (row0 + 2u < pc.rows) y[row0 + 2u] = acc2;
+            if (row0 + 3u < pc.rows) y[row0 + 3u] = acc3;
+        }
+    } else {
+        if (gl_SubgroupInvocationID == 0u) {
+            sred[0][gl_SubgroupID] = acc0;
+            sred[1][gl_SubgroupID] = acc1;
+            sred[2][gl_SubgroupID] = acc2;
+            sred[3][gl_SubgroupID] = acc3;
+        }
+        barrier();
+        if (lane == 0u) {
+            float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                t0 += sred[0][s]; t1 += sred[1][s]; t2 += sred[2][s]; t3 += sred[3][s];
+            }
+            y[r0] = t0;
+            if (row0 + 1u < pc.rows) y[row0 + 1u] = t1;
+            if (row0 + 2u < pc.rows) y[row0 + 2u] = t2;
+            if (row0 + 3u < pc.rows) y[row0 + 3u] = t3;
+        }
+    }
+}

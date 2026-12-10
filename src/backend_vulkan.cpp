@@ -182,6 +182,7 @@ struct VulkanBackend::Impl {
     VkPipeline pipe_lm    = VK_NULL_HANDLE;
     VkPipeline pipe_nvfp4 = VK_NULL_HANDLE;
     VkPipeline pipe_fp16  = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0  = VK_NULL_HANDLE;
     VkPipeline pipe_fwht  = VK_NULL_HANDLE;
 
     // Persistent device-resident LRU cache (2.4 GB avoids thrashing across 40 layers;
@@ -254,6 +255,7 @@ struct VulkanBackend::Impl {
             if (pipe_lm)     vkDestroyPipeline(device, pipe_lm, nullptr);
             if (pipe_nvfp4)  vkDestroyPipeline(device, pipe_nvfp4, nullptr);
             if (pipe_fp16)   vkDestroyPipeline(device, pipe_fp16, nullptr);
+            if (pipe_q4_0)   vkDestroyPipeline(device, pipe_q4_0, nullptr);
             if (pipe_fwht)   vkDestroyPipeline(device, pipe_fwht, nullptr);
             if (ds_pool)     vkDestroyDescriptorPool(device, ds_pool, nullptr);
             if (pipe_layout) vkDestroyPipelineLayout(device, pipe_layout, nullptr);
@@ -799,8 +801,9 @@ bool VulkanBackend::init(const std::string& shader_dir) {
     impl_->pipe_lm    = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_lm.comp.spv");
     impl_->pipe_nvfp4 = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_nvfp4.comp.spv");
     impl_->pipe_fp16  = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_fp16.comp.spv");
+    impl_->pipe_q4_0  = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_q4_0.comp.spv");
     impl_->pipe_fwht  = impl_->create_compute_pipeline(shader_dir + "/fwht_rht.comp.spv", impl_->fwht_pipe_layout);
-    if (!impl_->pipe_rtr && !impl_->pipe_lm && !impl_->pipe_nvfp4 && !impl_->pipe_fp16) return false;
+    if (!impl_->pipe_rtr && !impl_->pipe_lm && !impl_->pipe_nvfp4 && !impl_->pipe_fp16 && !impl_->pipe_q4_0) return false;
 
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_arena, Impl::ARENA_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_transient, Impl::TRANSIENT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -955,6 +958,23 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
         struct { uint32_t rows, cols; float outer; uint32_t pad; } pc{W.rows, W.cols, W.outer, 0};
         std::memcpy(push_buf, &pc, sizeof(pc));
         push_sz = sizeof(pc);
+    } else if (W.fmt == QuantFmt::Q4_0 && impl_->pipe_q4_0) {
+        size_t codes_sz = static_cast<size_t>(W.rows) * (W.cols / 2);
+        size_t sc_sz    = static_cast<size_t>(W.rows) * (W.cols / 32) * sizeof(uint16_t);
+        if (W.is_transient) {
+            uint32_t off0 = impl_->alloc_transient(W.codes, codes_sz, false);
+            uint32_t off1 = impl_->alloc_transient(W.scales_f16, sc_sz, false);
+            ds = impl_->bind_transient_ds(impl_->buf_transient.buffer, off0, codes_sz,
+                                          impl_->buf_transient.buffer, off1, sc_sz, impl_->buf_dummy.buffer);
+        } else {
+            VkBuffer b0 = impl_->get_or_upload_cached(W.codes, codes_sz, false);
+            VkBuffer b1 = impl_->get_or_upload_cached(W.scales_f16, sc_sz, false);
+            ds = impl_->get_or_create_ds(b0, b1, impl_->buf_dummy.buffer);
+        }
+        pipe = impl_->pipe_q4_0;
+        uint32_t pc[4] = {W.rows, W.cols, 0u, 0u};
+        std::memcpy(push_buf, pc, sizeof(pc));
+        push_sz = sizeof(pc);
     } else if (W.fmt == QuantFmt::FP16 && impl_->pipe_fp16) {
         size_t w_sz = static_cast<size_t>(W.rows) * W.cols * sizeof(uint16_t);
         VkBuffer b0 = impl_->get_or_upload_cached(W.dense_u16, w_sz, false);
@@ -978,7 +998,7 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
 
     uint32_t dyn_offs[2] = {x_off, y_off};
 
-    uint32_t groups_x = is_lm_fmt(W.fmt) ? ((W.rows + 3u) / 4u) : W.rows;
+    uint32_t groups_x = (is_lm_fmt(W.fmt) || W.fmt == QuantFmt::Q4_0) ? ((W.rows + 3u) / 4u) : W.rows;
     vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_layout,
                             0, 1, &ds, 2, dyn_offs);

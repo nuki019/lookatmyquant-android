@@ -488,6 +488,126 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
         return;
     }
 
+    if (W.fmt == QuantFmt::Q4_0) {
+        const uint32_t nb = cols / 32;
+        const size_t q_stride = static_cast<size_t>(nb) * 16;
+        thread_local std::vector<int8_t> qx_buf;
+        thread_local std::vector<float>  sx_buf;
+        qx_buf.resize(cols);
+        sx_buf.resize(nb);
+        int8_t* qx = qx_buf.data();
+        float*  sx = sx_buf.data();
+
+        // Quantize activation vector x to Q8_0 (block-32) once per GEMV
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float* xp = xr + static_cast<size_t>(b) * 32;
+            float amax = 0.0f;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            float32x4_t vmax = vdupq_n_f32(0.0f);
+            for (int i = 0; i < 32; i += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xp + i)));
+            amax = vmaxvq_f32(vmax);
+#else
+            for (int i = 0; i < 32; ++i) { float a = std::fabs(xp[i]); if (a > amax) amax = a; }
+#endif
+            const float d = amax / 127.0f;
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            sx[b] = d;
+            int8_t* qp = qx + static_cast<size_t>(b) * 32;
+            for (int i = 0; i < 32; ++i) {
+                qp[i] = static_cast<int8_t>(std::lrintf(xp[i] * id));
+            }
+        }
+
+        const uint8_t* qs_base = W.codes;
+        const uint16_t* sc_base = W.scales_f16;
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+        const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+        const int8x16_t off8 = vdupq_n_s8(8);
+        const auto* sc_f16 = reinterpret_cast<const __fp16*>(sc_base);
+        const int64_t r4_end = static_cast<int64_t>(rows & ~3u);
+
+        #pragma omp parallel for schedule(guided) if(rows >= 64)
+        for (int64_t r = 0; r < r4_end; r += 4) {
+            const uint8_t* qr0 = qs_base + static_cast<size_t>(r) * q_stride;
+            const uint8_t* qr1 = qr0 + q_stride;
+            const uint8_t* qr2 = qr1 + q_stride;
+            const uint8_t* qr3 = qr2 + q_stride;
+            const __fp16*  sr0 = sc_f16 + static_cast<size_t>(r) * nb;
+            const __fp16*  sr1 = sr0 + nb;
+            const __fp16*  sr2 = sr1 + nb;
+            const __fp16*  sr3 = sr2 + nb;
+
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (uint32_t b = 0; b < nb; ++b) {
+                int8x16_t x0 = vld1q_s8(qx + b * 32);
+                int8x16_t x1 = vld1q_s8(qx + b * 32 + 16);
+
+                uint8x16_t p0 = vld1q_u8(qr0 + b * 16);
+                uint8x16_t p1 = vld1q_u8(qr1 + b * 16);
+                uint8x16_t p2 = vld1q_u8(qr2 + b * 16);
+                uint8x16_t p3 = vld1q_u8(qr3 + b * 16);
+
+                int32x4_t d0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p0, mask_lo)), off8), x0),
+                                         vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p0, 4)), off8), x1);
+                int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p1, mask_lo)), off8), x0),
+                                         vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p1, 4)), off8), x1);
+                int32x4_t d2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p2, mask_lo)), off8), x0),
+                                         vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p2, 4)), off8), x1);
+                int32x4_t d3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p3, mask_lo)), off8), x0),
+                                         vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p3, 4)), off8), x1);
+
+                int32x4_t p01 = vpaddq_s32(d0, d1);
+                int32x4_t p23 = vpaddq_s32(d2, d3);
+                int32x4_t sums = vpaddq_s32(p01, p23);
+                float32x4_t sc = {
+                    static_cast<float>(sr0[b]) * sx[b],
+                    static_cast<float>(sr1[b]) * sx[b],
+                    static_cast<float>(sr2[b]) * sx[b],
+                    static_cast<float>(sr3[b]) * sx[b]
+                };
+                acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), sc);
+            }
+            vst1q_f32(y + r, acc);
+        }
+        for (uint32_t r = static_cast<uint32_t>(r4_end); r < rows; ++r) {
+            const uint8_t* qr = qs_base + static_cast<size_t>(r) * q_stride;
+            const __fp16*  sr = sc_f16 + static_cast<size_t>(r) * nb;
+            float acc = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                uint8x16_t p = vld1q_u8(qr + b * 16);
+                int8x16_t x0 = vld1q_s8(qx + b * 32);
+                int8x16_t x1 = vld1q_s8(qx + b * 32 + 16);
+                int32x4_t dot = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vsubq_s8(vreinterpretq_s8_u8(vandq_u8(p, mask_lo)), off8), x0),
+                                          vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p, 4)), off8), x1);
+                acc += static_cast<float>(vaddvq_s32(dot)) * (static_cast<float>(sr[b]) * sx[b]);
+            }
+            y[r] = acc;
+        }
+#else
+        #pragma omp parallel for schedule(guided) if(rows >= 64)
+        for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
+            const uint8_t* qr = qs_base + static_cast<size_t>(r) * q_stride;
+            const uint16_t* sr = sc_base + static_cast<size_t>(r) * nb;
+            float acc = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* qp = qr + b * 16;
+                const int8_t* xp0 = qx + b * 32;
+                const int8_t* xp1 = xp0 + 16;
+                int32_t isum = 0;
+                for (int i = 0; i < 16; ++i) {
+                    uint8_t v = qp[i];
+                    isum += (static_cast<int32_t>(v & 0x0F) - 8) * static_cast<int32_t>(xp0[i])
+                          + (static_cast<int32_t>(v >> 4) - 8)   * static_cast<int32_t>(xp1[i]);
+                }
+                acc += static_cast<float>(isum) * (fp16_to_f32(sr[b]) * sx[b]);
+            }
+            y[r] = acc;
+        }
+#endif
+        return;
+    }
+
     throw std::runtime_error("Unsupported QuantFmt in CpuNeonBackend::fused_gemv_raw");
 }
 

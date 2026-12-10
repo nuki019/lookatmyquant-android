@@ -27,6 +27,7 @@ enum class QuantFmt : uint8_t {
     RTR2P75 = 14,
     RTR3P5  = 15,
     RTR5    = 16,
+    Q4_0    = 17,
     ZERO    = 254,
     UNKNOWN = 255
 };
@@ -89,6 +90,10 @@ void decode_lm_row(
     const uint8_t* row_bytes,
     float scale, const float* lut,
     QuantFmt fmt, uint32_t n, float* out);
+
+// Q4_0 (group=32 symmetric INT4 + FP16 scale; split-16 nibble layout for zero-overhead ARMv8.2 sdot)
+void quantize_row_q4_0(const float* row, uint32_t cols, uint8_t* out_codes, uint16_t* out_scales_f16);
+void decode_q4_0_row(const uint8_t* row_codes, const uint16_t* row_scales_f16, uint32_t cols, float* out);
 
 void decode_nvfp4_row(
     const uint8_t* row_codes,        // n / 2 bytes
