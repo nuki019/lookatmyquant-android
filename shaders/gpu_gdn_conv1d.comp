@@ -1,0 +1,39 @@
+#version 450
+
+// GPU-resident GDN causal Conv1D (kernel=4) + SiLU + rolling conv_state update
+// Dispatched with groups_x = QKV_DIM / 64 (8192 / 64 = 128 workgroups)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ActBuf    { float act[]; };    // mixed_qkv (in), y (out)
+layout(set = 0, binding = 1) readonly buffer WeightBuf { float conv_w[]; }; // [4 * QKV_DIM]
+layout(set = 0, binding = 2) buffer StateBuf  { float cstate[]; }; // [3 * QKV_DIM] per GDN layer
+
+layout(push_constant) uniform Push {
+    uint qkv_off;    // offset in floats of mixed_qkv in act[]
+    uint y_off;      // offset in floats of y in act[]
+    uint w_off;      // offset in floats of conv_w in conv_w[]
+    uint st_off;     // offset in floats of layer's cstate in cstate[]
+    uint qkv_dim;    // 8192
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.qkv_dim) return;
+    uint D = pc.qkv_dim;
+
+    float c0 = cstate[pc.st_off + 0u * D + i];
+    float c1 = cstate[pc.st_off + 1u * D + i];
+    float c2 = cstate[pc.st_off + 2u * D + i];
+    float x0 = act[pc.qkv_off + i];
+
+    float acc = c0 * conv_w[pc.w_off + 0u * D + i]
+              + c1 * conv_w[pc.w_off + 1u * D + i]
+              + c2 * conv_w[pc.w_off + 2u * D + i]
+              + x0 * conv_w[pc.w_off + 3u * D + i];
+
+    act[pc.y_off + i] = acc / (1.0 + exp(-acc));
+
+    cstate[pc.st_off + 0u * D + i] = c1;
+    cstate[pc.st_off + 1u * D + i] = c2;
+    cstate[pc.st_off + 2u * D + i] = x0;
+}

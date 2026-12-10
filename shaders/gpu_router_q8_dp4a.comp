@@ -1,0 +1,77 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Vulkan 1.3 Hardware OpSDot Q8_0 Router GEMV (256 x 2048 -> 256 logits)
+// Compiled via glslc -> spirv-dis -> patch dp4a_op OpIMul to OpSDot -> spirv-as -> spirv-opt -O
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+struct Q8Block {
+    uvec4 lo;
+    uvec4 hi;
+    float scale;
+    int   sum8;
+    uint  _pad0;
+    uint  _pad1;
+};
+
+layout(set = 0, binding = 0) readonly buffer WqBuf  { uvec4 wq4[]; };   // [E, cols/16] (2 uvec4 per 32-elem block)
+layout(set = 0, binding = 1) readonly buffer WsBuf  { float ws[]; };    // [E, cols/32]
+layout(set = 0, binding = 2) readonly buffer Dummy  { float dummy[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf   { Q8Block xblk[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf  { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+int dp4a_op(int a, int b) {
+    return a * b; // Patched to OpSDot %int %a %b PackedVectorFormat4x8Bit
+}
+
+int dp4a_q8_block(uvec4 wlo, uvec4 whi, uvec4 xlo, uvec4 xhi) {
+    int d = dp4a_op(int(wlo.x), int(xlo.x));
+    d += dp4a_op(int(wlo.y), int(xlo.y));
+    d += dp4a_op(int(wlo.z), int(xlo.z));
+    d += dp4a_op(int(wlo.w), int(xlo.w));
+    d += dp4a_op(int(whi.x), int(xhi.x));
+    d += dp4a_op(int(whi.y), int(xhi.y));
+    d += dp4a_op(int(whi.z), int(xhi.z));
+    d += dp4a_op(int(whi.w), int(xhi.w));
+    return d;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) return;
+
+    uint last_r = pc.rows - 1u;
+    uint r0 = row0, r1 = min(row0 + 1u, last_r), r2 = min(row0 + 2u, last_r), r3 = min(row0 + 3u, last_r);
+    uint nb = pc.cols >> 5u;
+    uint b0 = r0 * nb, b1 = r1 * nb, b2 = r2 * nb, b3 = r3 * nb;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint b = lane; b < nb; b += 16u) {
+        Q8Block xb = xblk[b];
+        float sx = xb.scale;
+        acc0 += float(dp4a_q8_block(wq4[(b0 + b) * 2u], wq4[(b0 + b) * 2u + 1u], xb.lo, xb.hi)) * (ws[b0 + b] * sx);
+        acc1 += float(dp4a_q8_block(wq4[(b1 + b) * 2u], wq4[(b1 + b) * 2u + 1u], xb.lo, xb.hi)) * (ws[b1 + b] * sx);
+        acc2 += float(dp4a_q8_block(wq4[(b2 + b) * 2u], wq4[(b2 + b) * 2u + 1u], xb.lo, xb.hi)) * (ws[b2 + b] * sx);
+        acc3 += float(dp4a_q8_block(wq4[(b3 + b) * 2u], wq4[(b3 + b) * 2u + 1u], xb.lo, xb.hi)) * (ws[b3 + b] * sx);
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+
+    if (lane == 0u) {
+        y[r0] = acc0;
+        if (row0 + 1u < pc.rows) y[row0 + 1u] = acc1;
+        if (row0 + 2u < pc.rows) y[row0 + 2u] = acc2;
+        if (row0 + 3u < pc.rows) y[row0 + 3u] = acc3;
+    }
+}

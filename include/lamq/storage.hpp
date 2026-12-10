@@ -67,6 +67,7 @@ public:
     uint64_t cache_hits() const { return hits_; }
     uint64_t cache_misses() const { return misses_; }
     void reset_stats() { bytes_read_ = 0; hits_ = 0; misses_ = 0; }
+    void set_max_bytes(size_t max_bytes) { std::lock_guard<std::mutex> lk(mu_); max_bytes_ = max_bytes; }
 
 private:
     struct LayerStore {

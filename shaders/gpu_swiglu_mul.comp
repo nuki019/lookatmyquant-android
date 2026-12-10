@@ -1,0 +1,56 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GPU-resident SwiGLU (silu(a) * b) & MoE Final Combine
+// Mode 0: dst[i] = silu(a[i]) * b[i]
+// Mode 1: out[d] = sigmoid(dot(sh_gate_w, x)) * sh_out[d] + sum_{k=0..K-1} topw[k] * exp_dn[k*H + d]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ActBuf   { float act[]; };
+layout(set = 0, binding = 1) readonly buffer ParamBuf { float param[]; }; // sh_gate_w[H] or topw[K]
+
+layout(push_constant) uniform Push {
+    uint a_off;        // mode 0: gate_off; mode 1: sh_out_off
+    uint b_off;        // mode 0: up_off;   mode 1: exp_dn_base_off
+    uint dst_off;      // mode 0: dst_off;  mode 1: moe_out_off
+    uint extra_off;    // mode 1: x_off (for shared_gate_w dot)
+    uint count;        // mode 0: I (512);  mode 1: H (2048)
+    uint mode;         // 0 = swiglu, 1 = moe_combine
+    uint K;            // mode 1: num_experts_per_tok (8)
+    uint topw_off;     // mode 1: offset in act[] where topw[0..K-1] live
+    uint sh_gate_w_off;// mode 1: offset in param[] where layer's shared_gate_w[H] lives
+} pc;
+
+shared float sred[8];
+
+void main() {
+    if (pc.mode == 0u) {
+        uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.count) return;
+        float g = act[pc.a_off + i];
+        float u = act[pc.b_off + i];
+        act[pc.dst_off + i] = (g / (1.0 + exp(-g))) * u;
+    } else {
+        // Compute shared gate scalar = sigmoid(dot(param[sh_gate_w_off..+H], act[x_off..+H]))
+        uint tid = gl_LocalInvocationID.x;
+        uint H = pc.count;
+        float partial = 0.0;
+        for (uint i = tid; i < H; i += 64u) {
+            partial += param[pc.sh_gate_w_off + i] * act[pc.extra_off + i];
+        }
+        partial = subgroupAdd(partial);
+        if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = partial;
+        barrier();
+        float dotv = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) dotv += sred[s];
+        float sh_gate = 1.0 / (1.0 + exp(-dotv));
+
+        uint d = gl_GlobalInvocationID.x;
+        if (d >= H) return;
+        float acc = sh_gate * act[pc.a_off + d];
+        for (uint k = 0u; k < pc.K; ++k) {
+            acc += act[pc.topw_off + k] * act[pc.b_off + k * H + d];
+        }
+        act[pc.dst_off + d] = acc;
+    }
+}

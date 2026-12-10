@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// GPU-resident FP32 -> Q8Block (block-32 + sum8) quantizer for Vulkan 1.3 OpSDot
+// - local_size_x = 16 (1 subgroup on Mali-G925: ZERO shared memory, ZERO barriers!)
+// - 1 workgroup per 32-element block; lane t handles elements t (lo) and t+16 (hi)
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+struct Q8Block {
+    uint  lo[4];    // 16 x int8 (elements 0..15)
+    uint  hi[4];    // 16 x int8 (elements 16..31)
+    float scale;
+    int   sum8;
+    uint  _pad0;
+    uint  _pad1;
+};
+
+layout(set = 0, binding = 0) readonly  buffer ActF32 { float   xf[]; };
+layout(set = 0, binding = 1) writeonly buffer ActQ8  { Q8Block qb[]; };
+
+layout(push_constant) uniform Push {
+    uint src_f32_off; // offset in floats into xf[]
+    uint dst_blk_off; // offset in Q8Blocks into qb[]
+    uint num_blocks;  // cols / 32
+    uint _pad;
+} pc;
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    if (blk >= pc.num_blocks) return;
+    uint t = gl_LocalInvocationID.x; // 0..15
+
+    uint base = pc.src_f32_off + blk * 32u;
+    float v0 = xf[base + t];
+    float v1 = xf[base + t + 16u];
+
+    float amax = subgroupMax(max(abs(v0), abs(v1)));
+    float d = amax / 127.0;
+    float id = (d > 0.0) ? (1.0 / d) : 0.0;
+
+    int q0 = clamp(int(roundEven(v0 * id)), -127, 127);
+    int q1 = clamp(int(roundEven(v1 * id)), -127, 127);
+    int bsum = subgroupAdd(q0 + q1);
+
+    uint b0 = uint(q0) & 0xFFu;
+    uint b1 = uint(q1) & 0xFFu;
+
+    uint g = t & ~3u;
+    uint lo_pack = (subgroupShuffle(b0, g + 0u))
+                 | (subgroupShuffle(b0, g + 1u) << 8u)
+                 | (subgroupShuffle(b0, g + 2u) << 16u)
+                 | (subgroupShuffle(b0, g + 3u) << 24u);
+    uint hi_pack = (subgroupShuffle(b1, g + 0u))
+                 | (subgroupShuffle(b1, g + 1u) << 8u)
+                 | (subgroupShuffle(b1, g + 2u) << 16u)
+                 | (subgroupShuffle(b1, g + 3u) << 24u);
+
+    uint dst = pc.dst_blk_off + blk;
+    if ((t & 3u) == 0u) {
+        uint widx = t >> 2u;
+        qb[dst].lo[widx] = lo_pack;
+        qb[dst].hi[widx] = hi_pack;
+    }
+    if (t == 0u) {
+        qb[dst].scale = d;
+        qb[dst].sum8  = bsum * 8;
+        qb[dst]._pad0 = 0u;
+        qb[dst]._pad1 = 0u;
+    }
+}

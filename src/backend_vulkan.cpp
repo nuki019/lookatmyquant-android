@@ -182,17 +182,55 @@ struct VulkanBackend::Impl {
     VkPipeline pipe_lm    = VK_NULL_HANDLE;
     VkPipeline pipe_nvfp4 = VK_NULL_HANDLE;
     VkPipeline pipe_fp16  = VK_NULL_HANDLE;
-    VkPipeline pipe_q4_0      = VK_NULL_HANDLE;
-    VkPipeline pipe_q4_0_dp4a = VK_NULL_HANDLE;
-    VkPipeline pipe_fwht      = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0          = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0_dp4a     = VK_NULL_HANDLE;
+    VkPipeline pipe_router_q8_dp4a = VK_NULL_HANDLE;
+    VkPipeline pipe_fwht          = VK_NULL_HANDLE;
     bool has_dp4a = false;
 
-    // Persistent device-resident LRU cache (2.4 GB avoids thrashing across 40 layers;
-    // madvise(MADV_DONTNEED) reclaims duplicate mmap pages on Android so total RAM stays ~3.5 GB)
-    static constexpr size_t MAX_CACHE_BYTES = 2400ULL * 1024 * 1024;
-    static constexpr uint32_t MAX_DS_SETS   = 4096;
+    // GPU-resident graph pipelines & layouts
+    VkDescriptorSetLayout graph_ds2_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout graph_ds3_layout = VK_NULL_HANDLE;
+    VkPipelineLayout graph_pl2 = VK_NULL_HANDLE;
+    VkPipelineLayout graph_pl3 = VK_NULL_HANDLE;
+    VkPipeline pipe_quant_q8   = VK_NULL_HANDLE;
+    VkPipeline pipe_rmsnorm    = VK_NULL_HANDLE;
+    VkPipeline pipe_hc_mix     = VK_NULL_HANDLE;
+    VkPipeline pipe_swiglu     = VK_NULL_HANDLE;
+    VkPipeline pipe_gdn_conv1d = VK_NULL_HANDLE;
+    VkPipeline pipe_gdn_step   = VK_NULL_HANDLE;
+    VkPipeline pipe_qsa_kv     = VK_NULL_HANDLE;
+    VkPipeline pipe_qsa_attn   = VK_NULL_HANDLE;
+
+    VkDescriptorSet ds_quant_q8  = VK_NULL_HANDLE;
+    VkDescriptorSet ds_act_param = VK_NULL_HANDLE;
+    VkDescriptorSet ds_gdn_conv  = VK_NULL_HANDLE;
+    VkDescriptorSet ds_gdn_step  = VK_NULL_HANDLE;
+    VkDescriptorSet ds_qsa       = VK_NULL_HANDLE;
+    GpuBuffer buf_param;
+    GpuBuffer buf_conv_state;
+    GpuBuffer buf_rec_state;
+    GpuBuffer buf_kv_cache;
+    bool graph_ready = false;
+
+    // Zero-copy GPU-resident LRU cache for cold Q4_0 MoE experts (1 VkBuffer + 2 DS per expert, recycled on eviction!)
+    struct ColdGpuEntry {
+        GpuBuffer buf;
+        VkDescriptorSet ds_gu = VK_NULL_HANDLE;
+        VkDescriptorSet ds_dn = VK_NULL_HANDLE;
+        std::list<uint64_t>::iterator lru_it;
+    };
+    size_t cold_gpu_max_bytes = 3072ULL * 1024 * 1024;
+    size_t cold_gpu_bytes = 0;
+    std::list<uint64_t> cold_gpu_lru;
+    std::unordered_map<uint64_t, ColdGpuEntry> cold_gpu_cache;
+
+    // Persistent device-resident LRU cache (4.2 GB fits entire 3.58 GB Q4_0 hot weights with zero thrashing;
+    // madvise(MADV_DONTNEED) reclaims duplicate mmap pages on Android so total RAM stays ~3.6 GB)
+    static constexpr size_t MAX_CACHE_BYTES = 4200ULL * 1024 * 1024;
+    static constexpr uint32_t MAX_DS_SETS   = 16384;
     static constexpr VkDeviceSize ARENA_BYTES     = 16ULL * 1024 * 1024;
-    static constexpr VkDeviceSize TRANSIENT_BYTES = 16ULL * 1024 * 1024; // 16 MB unified-memory ring for cold experts on GPU!
+    static constexpr VkDeviceSize TRANSIENT_BYTES = 32ULL * 1024 * 1024; // 32 MB unified-memory ring for cold experts on GPU!
     static constexpr VkDeviceSize X_BIND_RANGE    = 64ULL * 1024;
     static constexpr VkDeviceSize Y_BIND_RANGE    = 1024ULL * 1024;
 
@@ -252,19 +290,40 @@ struct VulkanBackend::Impl {
             buf_e4m3.destroy(device);
             buf_staging.destroy(device);
             buf_dummy.destroy(device);
+            buf_param.destroy(device);
+            buf_conv_state.destroy(device);
+            buf_rec_state.destroy(device);
+            buf_kv_cache.destroy(device);
+            for (auto& [_, ce] : cold_gpu_cache) ce.buf.destroy(device);
+            cold_gpu_cache.clear();
+            cold_gpu_lru.clear();
+            cold_gpu_bytes = 0;
 
-            if (pipe_rtr)    vkDestroyPipeline(device, pipe_rtr, nullptr);
-            if (pipe_lm)     vkDestroyPipeline(device, pipe_lm, nullptr);
-            if (pipe_nvfp4)  vkDestroyPipeline(device, pipe_nvfp4, nullptr);
-            if (pipe_fp16)   vkDestroyPipeline(device, pipe_fp16, nullptr);
-            if (pipe_q4_0)      vkDestroyPipeline(device, pipe_q4_0, nullptr);
-            if (pipe_q4_0_dp4a) vkDestroyPipeline(device, pipe_q4_0_dp4a, nullptr);
-            if (pipe_fwht)      vkDestroyPipeline(device, pipe_fwht, nullptr);
-            if (ds_pool)     vkDestroyDescriptorPool(device, ds_pool, nullptr);
-            if (pipe_layout) vkDestroyPipelineLayout(device, pipe_layout, nullptr);
-            if (ds_layout)   vkDestroyDescriptorSetLayout(device, ds_layout, nullptr);
-            if (fwht_pipe_layout) vkDestroyPipelineLayout(device, fwht_pipe_layout, nullptr);
-            if (fwht_ds_layout)   vkDestroyDescriptorSetLayout(device, fwht_ds_layout, nullptr);
+            if (pipe_rtr)            vkDestroyPipeline(device, pipe_rtr, nullptr);
+            if (pipe_lm)             vkDestroyPipeline(device, pipe_lm, nullptr);
+            if (pipe_nvfp4)          vkDestroyPipeline(device, pipe_nvfp4, nullptr);
+            if (pipe_fp16)           vkDestroyPipeline(device, pipe_fp16, nullptr);
+            if (pipe_q4_0)           vkDestroyPipeline(device, pipe_q4_0, nullptr);
+            if (pipe_q4_0_dp4a)      vkDestroyPipeline(device, pipe_q4_0_dp4a, nullptr);
+            if (pipe_router_q8_dp4a) vkDestroyPipeline(device, pipe_router_q8_dp4a, nullptr);
+            if (pipe_fwht)           vkDestroyPipeline(device, pipe_fwht, nullptr);
+            if (pipe_quant_q8)       vkDestroyPipeline(device, pipe_quant_q8, nullptr);
+            if (pipe_rmsnorm)        vkDestroyPipeline(device, pipe_rmsnorm, nullptr);
+            if (pipe_hc_mix)         vkDestroyPipeline(device, pipe_hc_mix, nullptr);
+            if (pipe_swiglu)         vkDestroyPipeline(device, pipe_swiglu, nullptr);
+            if (pipe_gdn_conv1d)     vkDestroyPipeline(device, pipe_gdn_conv1d, nullptr);
+            if (pipe_gdn_step)       vkDestroyPipeline(device, pipe_gdn_step, nullptr);
+            if (pipe_qsa_kv)         vkDestroyPipeline(device, pipe_qsa_kv, nullptr);
+            if (pipe_qsa_attn)       vkDestroyPipeline(device, pipe_qsa_attn, nullptr);
+            if (ds_pool)             vkDestroyDescriptorPool(device, ds_pool, nullptr);
+            if (pipe_layout)         vkDestroyPipelineLayout(device, pipe_layout, nullptr);
+            if (ds_layout)           vkDestroyDescriptorSetLayout(device, ds_layout, nullptr);
+            if (fwht_pipe_layout)    vkDestroyPipelineLayout(device, fwht_pipe_layout, nullptr);
+            if (fwht_ds_layout)      vkDestroyDescriptorSetLayout(device, fwht_ds_layout, nullptr);
+            if (graph_pl2)           vkDestroyPipelineLayout(device, graph_pl2, nullptr);
+            if (graph_pl3)           vkDestroyPipelineLayout(device, graph_pl3, nullptr);
+            if (graph_ds2_layout)    vkDestroyDescriptorSetLayout(device, graph_ds2_layout, nullptr);
+            if (graph_ds3_layout)    vkDestroyDescriptorSetLayout(device, graph_ds3_layout, nullptr);
             if (fence)       vkDestroyFence(device, fence, nullptr);
             if (upload_fence) vkDestroyFence(device, upload_fence, nullptr);
             if (cmd_pool)    vkDestroyCommandPool(device, cmd_pool, nullptr);
@@ -839,10 +898,56 @@ bool VulkanBackend::init(const std::string& shader_dir) {
     impl_->pipe_fp16  = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_fp16.comp.spv");
     impl_->pipe_q4_0  = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_q4_0.comp.spv");
     if (impl_->has_dp4a) {
-        impl_->pipe_q4_0_dp4a = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_q4_0_dp4a.comp.spv");
+        impl_->pipe_q4_0_dp4a      = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_q4_0_dp4a.comp.spv");
+        impl_->pipe_router_q8_dp4a = impl_->create_compute_pipeline(shader_dir + "/gpu_router_q8_dp4a.comp.spv");
     }
     impl_->pipe_fwht  = impl_->create_compute_pipeline(shader_dir + "/fwht_rht.comp.spv", impl_->fwht_pipe_layout);
     if (!impl_->pipe_rtr && !impl_->pipe_lm && !impl_->pipe_nvfp4 && !impl_->pipe_fp16 && !impl_->pipe_q4_0 && !impl_->pipe_q4_0_dp4a) return false;
+
+    // GPU-resident graph descriptor layouts (2-SSBO & 3-SSBO) and pipelines
+    {
+        VkDescriptorSetLayoutBinding b2[2] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo ci2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        ci2.bindingCount = 2; ci2.pBindings = b2;
+        vkCreateDescriptorSetLayout(impl_->device, &ci2, nullptr, &impl_->graph_ds2_layout);
+
+        VkDescriptorSetLayoutBinding b3[3] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo ci3{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        ci3.bindingCount = 3; ci3.pBindings = b3;
+        vkCreateDescriptorSetLayout(impl_->device, &ci3, nullptr, &impl_->graph_ds3_layout);
+
+        VkPushConstantRange gpcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
+        VkPipelineLayoutCreateInfo pl2{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl2.setLayoutCount = 1; pl2.pSetLayouts = &impl_->graph_ds2_layout;
+        pl2.pushConstantRangeCount = 1; pl2.pPushConstantRanges = &gpcr;
+        vkCreatePipelineLayout(impl_->device, &pl2, nullptr, &impl_->graph_pl2);
+
+        VkPipelineLayoutCreateInfo pl3{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pl3.setLayoutCount = 1; pl3.pSetLayouts = &impl_->graph_ds3_layout;
+        pl3.pushConstantRangeCount = 1; pl3.pPushConstantRanges = &gpcr;
+        vkCreatePipelineLayout(impl_->device, &pl3, nullptr, &impl_->graph_pl3);
+
+        impl_->pipe_quant_q8   = impl_->create_compute_pipeline(shader_dir + "/gpu_quantize_q8_0.comp.spv", impl_->graph_pl2);
+        impl_->pipe_rmsnorm    = impl_->create_compute_pipeline(shader_dir + "/gpu_rmsnorm_1plus.comp.spv", impl_->graph_pl2);
+        impl_->pipe_hc_mix     = impl_->create_compute_pipeline(shader_dir + "/gpu_hc_mix.comp.spv",        impl_->graph_pl2);
+        impl_->pipe_swiglu     = impl_->create_compute_pipeline(shader_dir + "/gpu_swiglu_mul.comp.spv",    impl_->graph_pl2);
+        impl_->pipe_gdn_conv1d = impl_->create_compute_pipeline(shader_dir + "/gpu_gdn_conv1d.comp.spv",    impl_->graph_pl3);
+        impl_->pipe_gdn_step   = impl_->create_compute_pipeline(shader_dir + "/gpu_gdn_step.comp.spv",      impl_->graph_pl3);
+        impl_->pipe_qsa_kv     = impl_->create_compute_pipeline(shader_dir + "/gpu_qsa_kv_store.comp.spv",  impl_->graph_pl3);
+        impl_->pipe_qsa_attn   = impl_->create_compute_pipeline(shader_dir + "/gpu_qsa_attn.comp.spv",      impl_->graph_pl3);
+
+        impl_->graph_ready = (impl_->pipe_q4_0_dp4a && impl_->pipe_router_q8_dp4a &&
+                              impl_->pipe_quant_q8 && impl_->pipe_rmsnorm && impl_->pipe_hc_mix &&
+                              impl_->pipe_swiglu && impl_->pipe_gdn_conv1d && impl_->pipe_gdn_step &&
+                              impl_->pipe_qsa_kv && impl_->pipe_qsa_attn);
+    }
 
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_arena, Impl::ARENA_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_transient, Impl::TRANSIENT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -1093,6 +1198,363 @@ void VulkanBackend::rmsnorm_gated(const float* x, const float* gate, const float
     cpu_fallback_.rmsnorm_gated(x, gate, w, y, dim, eps, use_silu);
 }
 
+// ==================== GPU-Resident Vulkan 1.3 OpSDot Graph API ====================
+
+bool VulkanBackend::has_gpu_graph() const {
+    return ready_ && impl_ && impl_->graph_ready;
+}
+
+uint32_t VulkanBackend::graph_align(uint32_t bytes) const {
+    return impl_->align_up(bytes);
+}
+
+float* VulkanBackend::graph_act_ptr() {
+    return static_cast<float*>(impl_->buf_arena.mapped);
+}
+
+float* VulkanBackend::graph_param_ptr() {
+    return static_cast<float*>(impl_->buf_param.mapped);
+}
+
+void VulkanBackend::graph_init_buffers(size_t param_bytes, size_t conv_state_bytes,
+                                       size_t rec_state_bytes, size_t kv_cache_bytes) {
+    if (!impl_->graph_ready) return;
+    impl_->buf_param.destroy(impl_->device);
+    impl_->buf_conv_state.destroy(impl_->device);
+    impl_->buf_rec_state.destroy(impl_->device);
+    impl_->buf_kv_cache.destroy(impl_->device);
+
+    create_host_buffer(impl_->device, impl_->phys, impl_->buf_param,      std::max<size_t>(param_bytes, 64),      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    create_host_buffer(impl_->device, impl_->phys, impl_->buf_conv_state, std::max<size_t>(conv_state_bytes, 64), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    create_host_buffer(impl_->device, impl_->phys, impl_->buf_rec_state,  std::max<size_t>(rec_state_bytes, 64),  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    create_host_buffer(impl_->device, impl_->phys, impl_->buf_kv_cache,   std::max<size_t>(kv_cache_bytes, 64),   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+
+    auto alloc_ds = [&](VkDescriptorSetLayout layout) -> VkDescriptorSet {
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = impl_->ds_pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        vkAllocateDescriptorSets(impl_->device, &ai, &ds);
+        return ds;
+    };
+    auto bind2 = [&](VkDescriptorSet ds, VkBuffer b0, VkBuffer b1) {
+        VkDescriptorBufferInfo bi[2] = {{b0, 0, VK_WHOLE_SIZE}, {b1, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet w[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = ds; w[i].dstBinding = i;
+            w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi[i];
+        }
+        vkUpdateDescriptorSets(impl_->device, 2, w, 0, nullptr);
+    };
+    auto bind3 = [&](VkDescriptorSet ds, VkBuffer b0, VkBuffer b1, VkBuffer b2) {
+        VkDescriptorBufferInfo bi[3] = {{b0, 0, VK_WHOLE_SIZE}, {b1, 0, VK_WHOLE_SIZE}, {b2, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet w[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = ds; w[i].dstBinding = i;
+            w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi[i];
+        }
+        vkUpdateDescriptorSets(impl_->device, 3, w, 0, nullptr);
+    };
+
+    if (!impl_->ds_quant_q8)  impl_->ds_quant_q8  = alloc_ds(impl_->graph_ds2_layout);
+    if (!impl_->ds_act_param) impl_->ds_act_param = alloc_ds(impl_->graph_ds2_layout);
+    if (!impl_->ds_gdn_conv)  impl_->ds_gdn_conv  = alloc_ds(impl_->graph_ds3_layout);
+    if (!impl_->ds_gdn_step)  impl_->ds_gdn_step  = alloc_ds(impl_->graph_ds3_layout);
+    if (!impl_->ds_qsa)       impl_->ds_qsa       = alloc_ds(impl_->graph_ds3_layout);
+
+    bind2(impl_->ds_quant_q8,  impl_->buf_arena.buffer, impl_->buf_arena.buffer);
+    bind2(impl_->ds_act_param, impl_->buf_arena.buffer, impl_->buf_param.buffer);
+    bind3(impl_->ds_gdn_conv,  impl_->buf_arena.buffer, impl_->buf_param.buffer, impl_->buf_conv_state.buffer);
+    bind3(impl_->ds_gdn_step,  impl_->buf_arena.buffer, impl_->buf_param.buffer, impl_->buf_rec_state.buffer);
+    bind3(impl_->ds_qsa,       impl_->buf_arena.buffer, impl_->buf_param.buffer, impl_->buf_kv_cache.buffer);
+    graph_reset_state();
+}
+
+void VulkanBackend::graph_reset_state() {
+    if (!impl_->graph_ready) return;
+    if (impl_->buf_conv_state.mapped) std::memset(impl_->buf_conv_state.mapped, 0, static_cast<size_t>(impl_->buf_conv_state.capacity));
+    if (impl_->buf_rec_state.mapped)  std::memset(impl_->buf_rec_state.mapped,  0, static_cast<size_t>(impl_->buf_rec_state.capacity));
+    if (impl_->buf_kv_cache.mapped)   std::memset(impl_->buf_kv_cache.mapped,   0, static_cast<size_t>(impl_->buf_kv_cache.capacity));
+}
+
+void VulkanBackend::graph_begin() {
+    impl_->ensure_recording();
+}
+
+void VulkanBackend::graph_barrier() {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(impl_->cmd_buf,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+void VulkanBackend::graph_submit_and_wait() {
+    if (!impl_->cmd_recording) return;
+    vkEndCommandBuffer(impl_->cmd_buf);
+    impl_->cmd_recording = false;
+
+    auto tw0 = std::chrono::steady_clock::now();
+    vkResetFences(impl_->device, 1, &impl_->fence);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &impl_->cmd_buf;
+    if (vkQueueSubmit(impl_->queue, 1, &si, impl_->fence) != VK_SUCCESS) {
+        throw std::runtime_error("vkQueueSubmit failed in graph_submit_and_wait");
+    }
+    vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, UINT64_MAX);
+    auto tw1 = std::chrono::steady_clock::now();
+    impl_->prof_submits += 1;
+    impl_->prof_dispatches += impl_->dispatches_in_batch;
+    impl_->prof_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+    impl_->dispatches_in_batch = 0;
+    impl_->transient_cursor = 0;
+    impl_->ds_ring_cursor = 0;
+}
+
+void VulkanBackend::graph_quantize_q8(uint32_t src_f32_off, uint32_t dst_blk_off, uint32_t cols) {
+    uint32_t nb = cols / 32u;
+    uint32_t pc[4] = {src_f32_off, dst_blk_off, nb, 0u};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_quant_q8);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl2, 0, 1, &impl_->ds_quant_q8, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, nb, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_rmsnorm(uint32_t src_off, uint32_t dst_off, uint32_t w_off, uint32_t groups,
+                                  uint32_t group_size, float eps, bool w_broadcast) {
+    struct { uint32_t s, d, w, gs; float eps; uint32_t bc; } pc{src_off, dst_off, w_off, group_size, eps, w_broadcast ? 1u : 0u};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_rmsnorm);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl2, 0, 1, &impl_->ds_act_param, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(impl_->cmd_buf, groups, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_hc_mix(uint32_t h_off, uint32_t up_off, uint32_t vec_off, uint32_t inj_off,
+                                 uint32_t H, uint32_t mode) {
+    uint32_t pc[6] = {h_off, up_off, vec_off, inj_off, H, mode};
+    uint32_t gx = (mode == 0u) ? 5u : ((H + 63u) / 64u);
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_hc_mix);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl2, 0, 1, &impl_->ds_act_param, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, gx, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_swiglu(uint32_t a_off, uint32_t b_off, uint32_t dst_off, uint32_t count) {
+    uint32_t pc[9] = {a_off, b_off, dst_off, 0u, count, 0u, 0u, 0u, 0u};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_swiglu);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl2, 0, 1, &impl_->ds_act_param, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, (count + 63u) / 64u, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_moe_combine(uint32_t sh_out_off, uint32_t exp_dn_off, uint32_t dst_off,
+                                      uint32_t x_off, uint32_t sh_gate_w_off, uint32_t H, uint32_t K, uint32_t topw_off) {
+    uint32_t pc[9] = {sh_out_off, exp_dn_off, dst_off, x_off, H, 1u, K, topw_off, sh_gate_w_off};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_swiglu);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl2, 0, 1, &impl_->ds_act_param, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, (H + 63u) / 64u, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_gdn_conv1d(uint32_t qkv_off, uint32_t y_off, uint32_t w_off, uint32_t st_off, uint32_t qkv_dim) {
+    uint32_t pc[5] = {qkv_off, y_off, w_off, st_off, qkv_dim};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gdn_conv1d);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl3, 0, 1, &impl_->ds_gdn_conv, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, (qkv_dim + 63u) / 64u, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_gdn_step(uint32_t x_off, uint32_t y_off, uint32_t z_off, uint32_t core_off,
+                                   uint32_t prm_off, uint32_t rec_off, uint32_t H, uint32_t flags, float eps) {
+    struct { uint32_t x, y, z, c, p, r, H, f; float eps; } pc{x_off, y_off, z_off, core_off, prm_off, rec_off, H, flags, eps};
+    uint32_t n_vh = (flags >> 16u) & 0xFFu;
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_gdn_step);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl3, 0, 1, &impl_->ds_gdn_step, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(impl_->cmd_buf, n_vh, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_qsa_kv_store(uint32_t k_off, uint32_t v_off, uint32_t knorm_off, uint32_t rope_off,
+                                       uint32_t kc_off, uint32_t vc_off, uint32_t pos, uint32_t max_ctx,
+                                       uint32_t rot_dim, float eps, uint32_t Hkv) {
+    struct { uint32_t k, v, kn, rp, kc, vc, pos, mc, rd; float eps; } pc{k_off, v_off, knorm_off, rope_off, kc_off, vc_off, pos, max_ctx, rot_dim, eps};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_qsa_kv);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl3, 0, 1, &impl_->ds_qsa, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(impl_->cmd_buf, Hkv, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_qsa_attn(uint32_t q_off, uint32_t out_off, uint32_t qnorm_off, uint32_t rope_off,
+                                   uint32_t kc_off, uint32_t vc_off, uint32_t seq_len, uint32_t max_ctx,
+                                   uint32_t rep, uint32_t rot_dim, float eps, uint32_t Hq) {
+    struct { uint32_t q, o, qn, rp, kc, vc, sl, mc, rr; float eps; } pc{q_off, out_off, qnorm_off, rope_off, kc_off, vc_off, seq_len, max_ctx, (rot_dim << 16u) | (rep & 0xFFFFu), eps};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_qsa_attn);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->graph_pl3, 0, 1, &impl_->ds_qsa, 0, nullptr);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->graph_pl3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(impl_->cmd_buf, Hq, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_q4_0_gemv(const PackedMatrixView& W, uint32_t q8_byte_off, uint32_t y_byte_off) {
+    size_t codes_sz = static_cast<size_t>(W.rows) * (W.cols / 2);
+    size_t sc_sz    = static_cast<size_t>(W.rows) * (W.cols / 32) * sizeof(uint16_t);
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    if (W.is_transient) {
+        uint32_t off0 = impl_->alloc_transient(W.codes, codes_sz, false);
+        uint32_t off1 = impl_->alloc_transient(W.scales_f16, sc_sz, false);
+        ds = impl_->bind_transient_ds(impl_->buf_transient.buffer, off0, codes_sz,
+                                      impl_->buf_transient.buffer, off1, sc_sz, impl_->buf_dummy.buffer);
+    } else {
+        VkBuffer b0 = impl_->get_or_upload_cached(W.codes, codes_sz, false);
+        VkBuffer b1 = impl_->get_or_upload_cached(W.scales_f16, sc_sz, false);
+        ds = impl_->get_or_create_ds(b0, b1, impl_->buf_dummy.buffer);
+    }
+    uint32_t dyn_offs[2] = {q8_byte_off, y_byte_off};
+    uint32_t pc[4] = {W.rows, W.cols, 0u, 0u};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_q4_0_dp4a);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_layout, 0, 1, &ds, 2, dyn_offs);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, (W.rows + 3u) / 4u, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_q8_0_router(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
+                                      uint32_t q8_byte_off, uint32_t y_byte_off) {
+    size_t wq_sz = static_cast<size_t>(rows) * cols;
+    size_t ws_sz = static_cast<size_t>(rows) * (cols / 32) * sizeof(float);
+    VkBuffer b0 = impl_->get_or_upload_cached(wq, wq_sz, false);
+    VkBuffer b1 = impl_->get_or_upload_cached(ws, ws_sz, false);
+    VkDescriptorSet ds = impl_->get_or_create_ds(b0, b1, impl_->buf_dummy.buffer);
+    uint32_t dyn_offs[2] = {q8_byte_off, y_byte_off};
+    uint32_t pc[4] = {rows, cols, 0u, 0u};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_router_q8_dp4a);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_layout, 0, 1, &ds, 2, dyn_offs);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, (rows + 3u) / 4u, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
+void VulkanBackend::graph_set_cold_cache_bytes(size_t max_bytes) {
+    impl_->cold_gpu_max_bytes = max_bytes;
+}
+
+bool VulkanBackend::graph_has_cold_expert(uint64_t key) const {
+    return impl_->cold_gpu_cache.find(key) != impl_->cold_gpu_cache.end();
+}
+
+void VulkanBackend::graph_upload_cold_expert(uint64_t key,
+                                             const uint8_t* gu_codes, size_t gu_codes_sz,
+                                             const uint16_t* gu_sc,   size_t gu_sc_sz,
+                                             const uint8_t* dn_codes, size_t dn_codes_sz,
+                                             const uint16_t* dn_sc,   size_t dn_sc_sz) {
+    auto it = impl_->cold_gpu_cache.find(key);
+    if (it != impl_->cold_gpu_cache.end()) {
+        impl_->cold_gpu_lru.splice(impl_->cold_gpu_lru.begin(), impl_->cold_gpu_lru, it->second.lru_it);
+        return;
+    }
+
+    uint32_t off_gu_c = 0;
+    uint32_t off_gu_s = impl_->align_up(static_cast<uint32_t>(gu_codes_sz));
+    uint32_t off_dn_c = impl_->align_up(off_gu_s + static_cast<uint32_t>(gu_sc_sz));
+    uint32_t off_dn_s = impl_->align_up(off_dn_c + static_cast<uint32_t>(dn_codes_sz));
+    size_t total_sz   = impl_->align_up(off_dn_s + static_cast<uint32_t>(dn_sc_sz));
+
+    Impl::ColdGpuEntry entry;
+    bool reused = false;
+    // Recycle oldest victim's VkBuffer & descriptor sets in-place when cache is full!
+    if (impl_->cold_gpu_bytes + total_sz > impl_->cold_gpu_max_bytes && !impl_->cold_gpu_lru.empty()) {
+        uint64_t victim = impl_->cold_gpu_lru.back();
+        impl_->cold_gpu_lru.pop_back();
+        auto vit = impl_->cold_gpu_cache.find(victim);
+        if (vit != impl_->cold_gpu_cache.end()) {
+            if (vit->second.buf.capacity == total_sz && vit->second.buf.mapped) {
+                entry = std::move(vit->second);
+                reused = true;
+            } else {
+                impl_->cold_gpu_bytes -= static_cast<size_t>(vit->second.buf.capacity);
+                vit->second.buf.destroy(impl_->device);
+            }
+            impl_->cold_gpu_cache.erase(vit);
+        }
+    }
+
+    if (!reused) {
+        create_host_buffer(impl_->device, impl_->phys, entry.buf, total_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        impl_->cold_gpu_bytes += total_sz;
+        VkDescriptorSetLayout layouts[2] = {impl_->ds_layout, impl_->ds_layout};
+        VkDescriptorSet dss[2] = {};
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = impl_->ds_pool;
+        ai.descriptorSetCount = 2;
+        ai.pSetLayouts = layouts;
+        if (vkAllocateDescriptorSets(impl_->device, &ai, dss) != VK_SUCCESS) {
+            throw std::runtime_error("cold_gpu_cache descriptor pool exhausted");
+        }
+        entry.ds_gu = dss[0];
+        entry.ds_dn = dss[1];
+
+        auto write_ds = [&](VkDescriptorSet ds, uint32_t oc, size_t sc, uint32_t os, size_t ss) {
+            VkDescriptorBufferInfo bi[5] = {
+                {entry.buf.buffer, oc, sc},
+                {entry.buf.buffer, os, ss},
+                {impl_->buf_dummy.buffer, 0, 64},
+                {impl_->buf_arena.buffer, 0, Impl::X_BIND_RANGE},
+                {impl_->buf_arena.buffer, 0, Impl::Y_BIND_RANGE},
+            };
+            VkWriteDescriptorSet w[5]{};
+            for (uint32_t i = 0; i < 5; ++i) {
+                w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w[i].dstSet = ds; w[i].dstBinding = i; w[i].descriptorCount = 1;
+                w[i].descriptorType = (i >= 3) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                w[i].pBufferInfo = &bi[i];
+            }
+            vkUpdateDescriptorSets(impl_->device, 5, w, 0, nullptr);
+        };
+        write_ds(entry.ds_gu, off_gu_c, gu_codes_sz, off_gu_s, gu_sc_sz);
+        write_ds(entry.ds_dn, off_dn_c, dn_codes_sz, off_dn_s, dn_sc_sz);
+    }
+
+    auto* base = static_cast<uint8_t*>(entry.buf.mapped);
+    std::memcpy(base + off_gu_c, gu_codes, gu_codes_sz);
+    std::memcpy(base + off_gu_s, gu_sc,    gu_sc_sz);
+    std::memcpy(base + off_dn_c, dn_codes, dn_codes_sz);
+    std::memcpy(base + off_dn_s, dn_sc,    dn_sc_sz);
+
+    impl_->cold_gpu_lru.push_front(key);
+    entry.lru_it = impl_->cold_gpu_lru.begin();
+    impl_->cold_gpu_cache.emplace(key, std::move(entry));
+}
+
+void VulkanBackend::graph_dispatch_cold_expert(uint64_t key, bool is_dn, uint32_t rows, uint32_t cols,
+                                               uint32_t q8_byte_off, uint32_t y_byte_off) {
+    auto& entry = impl_->cold_gpu_cache.at(key);
+    impl_->cold_gpu_lru.splice(impl_->cold_gpu_lru.begin(), impl_->cold_gpu_lru, entry.lru_it);
+    VkDescriptorSet ds = is_dn ? entry.ds_dn : entry.ds_gu;
+    uint32_t dyn_offs[2] = {q8_byte_off, y_byte_off};
+    uint32_t pc[4] = {rows, cols, 0u, 0u};
+    vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_q4_0_dp4a);
+    vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_layout, 0, 1, &ds, 2, dyn_offs);
+    vkCmdPushConstants(impl_->cmd_buf, impl_->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(impl_->cmd_buf, (rows + 3u) / 4u, 1, 1);
+    impl_->dispatches_in_batch += 1;
+}
+
 #else // !LAMQ_HAS_VULKAN
 
 struct VulkanBackend::Impl {};
@@ -1106,6 +1568,30 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
 void VulkanBackend::dense_gemv_f32(const float* W, uint32_t rows, uint32_t cols, const float* x, float* y) { cpu_fallback_.dense_gemv_f32(W, rows, cols, x, y); }
 void VulkanBackend::rmsnorm_1plus(const float* x, const float* w, float* y, uint32_t dim, float eps, uint32_t group_size) { cpu_fallback_.rmsnorm_1plus(x, w, y, dim, eps, group_size); }
 void VulkanBackend::rmsnorm_gated(const float* x, const float* gate, const float* w, float* y, uint32_t dim, float eps, bool use_silu) { cpu_fallback_.rmsnorm_gated(x, gate, w, y, dim, eps, use_silu); }
+bool VulkanBackend::has_gpu_graph() const { return false; }
+void VulkanBackend::graph_init_buffers(size_t, size_t, size_t, size_t) {}
+void VulkanBackend::graph_reset_state() {}
+float* VulkanBackend::graph_act_ptr() { return nullptr; }
+float* VulkanBackend::graph_param_ptr() { return nullptr; }
+uint32_t VulkanBackend::graph_align(uint32_t b) const { return b; }
+void VulkanBackend::graph_begin() {}
+void VulkanBackend::graph_barrier() {}
+void VulkanBackend::graph_submit_and_wait() {}
+void VulkanBackend::graph_quantize_q8(uint32_t, uint32_t, uint32_t) {}
+void VulkanBackend::graph_rmsnorm(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, bool) {}
+void VulkanBackend::graph_hc_mix(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VulkanBackend::graph_swiglu(uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VulkanBackend::graph_moe_combine(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VulkanBackend::graph_gdn_conv1d(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VulkanBackend::graph_gdn_step(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float) {}
+void VulkanBackend::graph_qsa_kv_store(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t) {}
+void VulkanBackend::graph_qsa_attn(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t) {}
+void VulkanBackend::graph_q4_0_gemv(const PackedMatrixView&, uint32_t, uint32_t) {}
+void VulkanBackend::graph_q8_0_router(const int8_t*, const float*, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void VulkanBackend::graph_set_cold_cache_bytes(size_t) {}
+bool VulkanBackend::graph_has_cold_expert(uint64_t) const { return false; }
+void VulkanBackend::graph_upload_cold_expert(uint64_t, const uint8_t*, size_t, const uint16_t*, size_t, const uint8_t*, size_t, const uint16_t*, size_t) {}
+void VulkanBackend::graph_dispatch_cold_expert(uint64_t, bool, uint32_t, uint32_t, uint32_t, uint32_t) {}
 
 #endif
 

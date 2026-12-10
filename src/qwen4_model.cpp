@@ -627,8 +627,101 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
     }
 
     logits_.resize(cfg_.vocab_size);
+    init_gpu_graph();
     reset_state();
     return true;
+}
+
+void Qwen4Model::init_gpu_graph() {
+    use_gpu_graph_ = false;
+    auto* vk = dynamic_cast<VulkanBackend*>(backend_.get());
+    if (!vk || !vk->has_gpu_graph()) return;
+    if (cfg_.hc_count != 4 || cfg_.linear_key_head_dim != 128 ||
+        cfg_.linear_value_head_dim != 128 || cfg_.head_dim != 256) return;
+
+    auto is_pure_q4 = [](const PackedLinear& pl) {
+        const auto& v = pl.view;
+        return v.fmt == QuantFmt::Q4_0 && !v.s_in && !v.s_out && !v.lora_rank && !v.row_scale;
+    };
+    for (const auto& lw : layers_) {
+        if (!is_pure_q4(lw.attn_hc_down) || !is_pure_q4(lw.attn_hc_up) ||
+            !is_pure_q4(lw.mlp_hc_down)  || !is_pure_q4(lw.mlp_hc_up)  ||
+            !is_pure_q4(lw.shared_gate_proj) || !is_pure_q4(lw.shared_up_proj) || !is_pure_q4(lw.shared_down_proj) ||
+            lw.router_q8.empty()) {
+            return;
+        }
+        if (lw.is_full_attn) {
+            if (!is_pure_q4(lw.qsa_q_proj) || !is_pure_q4(lw.qsa_k_proj) ||
+                !is_pure_q4(lw.qsa_v_proj) || !is_pure_q4(lw.qsa_o_proj)) return;
+        } else {
+            if (!is_pure_q4(lw.gdn_in_qkv) || !is_pure_q4(lw.gdn_in_z) || !is_pure_q4(lw.gdn_out_proj)) return;
+        }
+    }
+
+    // Pack all small FP32 layer weights + RoPE tables into 1 contiguous GPU param buffer
+    const uint32_t rot_dim = static_cast<uint32_t>(cfg_.head_dim * cfg_.partial_rotary_factor);
+    const uint32_t qkv_dim = 2 * cfg_.linear_num_key_heads * cfg_.linear_key_head_dim
+                           + cfg_.linear_num_value_heads * cfg_.linear_value_head_dim;
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t N_VH = cfg_.linear_num_value_heads;
+
+    std::vector<float> param_blob;
+    auto push_vec = [&](const std::vector<float>& v) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(param_blob.size());
+        param_blob.insert(param_blob.end(), v.begin(), v.end());
+        return off;
+    };
+
+    gpu_layers_.assign(cfg_.num_hidden_layers, GpuLayerOffsets{});
+    uint32_t gdn_idx = 0, qsa_idx = 0;
+    for (uint32_t li = 0; li < cfg_.num_hidden_layers; ++li) {
+        const auto& lw = layers_[li];
+        auto& gl = gpu_layers_[li];
+        gl.attn_hc_norm   = push_vec(lw.attn_hc_norm);
+        gl.attn_hc_inject = push_vec(lw.attn_hc_inject);
+        gl.mlp_hc_norm    = push_vec(lw.mlp_hc_norm);
+        gl.mlp_hc_inject  = push_vec(lw.mlp_hc_inject);
+        gl.shared_gate_w  = push_vec(lw.shared_gate_w);
+        if (lw.is_full_attn) {
+            gl.qsa_qnorm = push_vec(lw.qsa_q_norm);
+            gl.qsa_knorm = push_vec(lw.qsa_k_norm);
+            uint32_t per_layer_u32 = cfg_.num_key_value_heads * opts_.max_context * 128u;
+            gl.qsa_kc = (2u * qsa_idx) * per_layer_u32;
+            gl.qsa_vc = (2u * qsa_idx + 1u) * per_layer_u32;
+            ++qsa_idx;
+        } else {
+            gl.gdn_conv_w = push_vec(lw.gdn_conv_w);
+            gl.gdn_prm = static_cast<uint32_t>(param_blob.size());
+            param_blob.insert(param_blob.end(), lw.gdn_in_a.begin(), lw.gdn_in_a.end());
+            param_blob.insert(param_blob.end(), lw.gdn_in_b.begin(), lw.gdn_in_b.end());
+            param_blob.insert(param_blob.end(), lw.gdn_A_log.begin(), lw.gdn_A_log.end());
+            param_blob.insert(param_blob.end(), lw.gdn_dt_bias.begin(), lw.gdn_dt_bias.end());
+            param_blob.insert(param_blob.end(), lw.gdn_norm_w.begin(), lw.gdn_norm_w.end());
+            gl.gdn_cstate = gdn_idx * 3u * qkv_dim;
+            gl.gdn_rec    = gdn_idx * N_VH * (128u * 64u);
+            ++gdn_idx;
+        }
+    }
+    // Interleaved per-pos RoPE [pos * 2 * rot_dim]: cos[rot_dim], sin[rot_dim]
+    gpu_rope_base_ = static_cast<uint32_t>(param_blob.size());
+    param_blob.resize(param_blob.size() + static_cast<size_t>(opts_.max_context) * 2u * rot_dim);
+    for (uint32_t p = 0; p < opts_.max_context; ++p) {
+        float* dst = param_blob.data() + gpu_rope_base_ + static_cast<size_t>(p) * 2u * rot_dim;
+        std::memcpy(dst,           rope_cos_.data() + static_cast<size_t>(p) * rot_dim, rot_dim * sizeof(float));
+        std::memcpy(dst + rot_dim, rope_sin_.data() + static_cast<size_t>(p) * rot_dim, rot_dim * sizeof(float));
+    }
+
+    size_t conv_bytes = static_cast<size_t>(gdn_idx) * 3u * qkv_dim * sizeof(float);
+    size_t rec_bytes  = static_cast<size_t>(gdn_idx) * N_VH * 128u * 64u * sizeof(uint32_t);
+    size_t kv_bytes   = static_cast<size_t>(qsa_idx) * 2u * cfg_.num_key_value_heads * opts_.max_context * 128u * sizeof(uint32_t);
+    vk->graph_init_buffers(param_blob.size() * sizeof(float), conv_bytes, rec_bytes, kv_bytes);
+    vk->graph_set_cold_cache_bytes(opts_.cold_lru_mb * 1024ULL * 1024ULL);
+    if (cold_store_) cold_store_->set_max_bytes(0); // Avoid double-caching in CPU RAM when GPU LRU owns cold experts!
+    std::memcpy(vk->graph_param_ptr(), param_blob.data(), param_blob.size() * sizeof(float));
+    use_gpu_graph_ = true;
+    std::cerr << "[lamq-android] GPU-Resident Vulkan 1.3 OpSDot Graph ENABLED ("
+              << (param_blob.size() * 4 / 1024) << " KB params, "
+              << ((conv_bytes + rec_bytes + kv_bytes) / (1024 * 1024)) << " MB state)\n";
 }
 
 void Qwen4Model::reset_state() {
@@ -670,6 +763,9 @@ void Qwen4Model::reset_state() {
         }
     }
     if (cold_store_) cold_store_->reset_stats();
+    if (use_gpu_graph_) {
+        if (auto* vk = dynamic_cast<VulkanBackend*>(backend_.get())) vk->graph_reset_state();
+    }
     prof_.reset();
 }
 
@@ -1536,7 +1632,291 @@ void Qwen4Model::compute_lm_head(const std::vector<float>& h_final) {
     }
 }
 
+const std::vector<float>& Qwen4Model::forward_token_vulkan_graph(int64_t token_id) {
+    auto* vk = static_cast<VulkanBackend*>(backend_.get());
+    const uint32_t C = cfg_.hc_count; // 4
+    const uint32_t H = cfg_.hidden_size; // 2048
+    const uint32_t CH = C * H; // 8192
+    const uint32_t I = cfg_.moe_intermediate_size; // 512
+    const uint32_t E = cfg_.num_experts; // 256
+    const uint32_t K = (opts_.top_k_override > 0 && opts_.top_k_override <= cfg_.num_experts_per_tok)
+                     ? opts_.top_k_override : cfg_.num_experts_per_tok;
+    const uint32_t N_KH = cfg_.linear_num_key_heads;
+    const uint32_t N_VH = cfg_.linear_num_value_heads;
+    const uint32_t QKV_DIM = 2 * N_KH * cfg_.linear_key_head_dim + N_VH * cfg_.linear_value_head_dim;
+    const uint32_t Hq = cfg_.num_attention_heads;
+    const uint32_t Hkv = cfg_.num_key_value_heads;
+    const uint32_t rot_dim = static_cast<uint32_t>(cfg_.head_dim * cfg_.partial_rotary_factor);
+    const uint32_t pos = state_.pos;
+    const bool use_silu = (cfg_.output_gate_type == "silu");
+    const uint32_t gdn_flags = (use_silu ? 1u : 0u) | (N_KH << 8u) | (N_VH << 16u);
+
+    // Byte offsets in buf_arena aligned to 768 bytes (= lcm(256, 48)) so every offset is
+    // simultaneously valid for dynamic SSBO binding, float indexing (/4), and Q8Block indexing (/48)!
+    auto a768 = [](uint32_t b) { return ((b + 767u) / 768u) * 768u; };
+    uint32_t cur = 0;
+    auto alloc = [&](uint32_t bytes) { uint32_t o = cur; cur += a768(bytes); return o; };
+
+    const uint32_t B_H       = alloc(CH * 4);
+    const uint32_t B_HN      = alloc(CH * 4);
+    const uint32_t B_HC_MID  = alloc(256 * 4);
+    const uint32_t B_HC_UP   = alloc(CH * 4);
+    const uint32_t B_INJ     = alloc(16 * 4);
+    const uint32_t B_MIXED   = alloc(H * 4);
+    const uint32_t B_Q8_8K   = alloc((CH / 32) * 48);
+    const uint32_t B_Q8_2K   = alloc((H / 32) * 48);
+    const uint32_t B_Q8_4K   = alloc((4096 / 32) * 48);
+    const uint32_t B_Q8_256  = alloc((256 / 32) * 48);
+    const uint32_t B_Q8_512  = alloc((512 / 32) * 48);
+    const uint32_t B_QKV     = alloc(std::max(QKV_DIM, Hq * 512u) * 4);
+    const uint32_t B_Z       = alloc(4096 * 4);
+    const uint32_t B_CONV_Y  = alloc(QKV_DIM * 4);
+    const uint32_t B_CORE    = alloc(4096 * 4);
+    const uint32_t B_DELTA   = alloc(H * 4);
+    const uint32_t B_RLOGITS = alloc(E * 4);
+    const uint32_t B_TOPW    = alloc(16 * 4);
+    const uint32_t B_SH_G    = alloc(I * 4);
+    const uint32_t B_SH_U    = alloc(I * 4);
+    const uint32_t B_SH_MID  = alloc(I * 4);
+    const uint32_t B_SH_OUT  = alloc(H * 4);
+    const uint32_t EXP_GU_STRIDE  = a768(2 * I * 4);
+    const uint32_t EXP_MID_STRIDE = a768(I * 4);
+    const uint32_t EXP_Q8_STRIDE  = a768((I / 32) * 48);
+    const uint32_t B_EXP_GU  = alloc(K * EXP_GU_STRIDE);
+    const uint32_t B_EXP_MID = alloc(K * EXP_MID_STRIDE);
+    const uint32_t B_EXP_Q8  = alloc(K * EXP_Q8_STRIDE);
+    const uint32_t B_EXP_DN  = alloc(K * H * 4); // H*4 = 8192 is 256-aligned & contiguous!
+
+    float* act = vk->graph_act_ptr();
+
+    // 1. Input embedding -> copy into B_H [4 * H]
+    std::vector<float> emb(H);
+    embedding_.lookup(token_id, emb.data());
+    for (uint32_t c = 0; c < C; ++c) {
+        std::memcpy(act + (B_H / 4) + c * H, emb.data(), H * sizeof(float));
+    }
+
+    auto record_hc_pre = [&](uint32_t norm_off, uint32_t inj_w_off,
+                             const PackedLinear& down, const PackedLinear& up) {
+        vk->graph_rmsnorm(B_H / 4, B_HN / 4, norm_off, C, H, cfg_.rms_norm_eps, false);
+        vk->graph_barrier();
+        vk->graph_quantize_q8(B_HN / 4, B_Q8_8K / 48, CH);
+        vk->graph_barrier();
+        vk->graph_q4_0_gemv(down.view, B_Q8_8K, B_HC_MID);
+        vk->graph_barrier();
+        vk->graph_hc_mix(B_HN / 4, B_HC_MID / 4, B_INJ / 4, inj_w_off, H, 0u);
+        vk->graph_barrier();
+        vk->graph_quantize_q8(B_HC_MID / 4, B_Q8_256 / 48, 256);
+        vk->graph_barrier();
+        vk->graph_q4_0_gemv(up.view, B_Q8_256, B_HC_UP);
+        vk->graph_barrier();
+        vk->graph_hc_mix(B_HN / 4, B_HC_UP / 4, B_MIXED / 4, 0u, H, 1u);
+        vk->graph_barrier();
+    };
+
+    vk->graph_begin();
+    for (uint32_t li = 0; li < cfg_.num_hidden_layers; ++li) {
+        const auto& lw = layers_[li];
+        const auto& gl = gpu_layers_[li];
+
+        if (lw.has_ple) {
+            vk->graph_submit_and_wait();
+            std::vector<float> h_cpu(CH);
+            std::memcpy(h_cpu.data(), act + (B_H / 4), CH * sizeof(float));
+            apply_ple(lw, token_id, h_cpu);
+            std::memcpy(act + (B_H / 4), h_cpu.data(), CH * sizeof(float));
+            vk->graph_begin();
+        }
+
+        // A. Attention / GDN sublayer (100% GPU-resident, zero CPU sync!)
+        record_hc_pre(gl.attn_hc_norm, gl.attn_hc_inject, lw.attn_hc_down, lw.attn_hc_up);
+        vk->graph_quantize_q8(B_MIXED / 4, B_Q8_2K / 48, H);
+        vk->graph_barrier();
+
+        if (lw.is_full_attn) {
+            vk->graph_q4_0_gemv(lw.qsa_q_proj.view, B_Q8_2K, B_QKV);
+            vk->graph_q4_0_gemv(lw.qsa_k_proj.view, B_Q8_2K, B_Z);
+            vk->graph_q4_0_gemv(lw.qsa_v_proj.view, B_Q8_2K, B_CONV_Y);
+            vk->graph_barrier();
+            uint32_t rope_off = gpu_rope_base_ + pos * 2u * rot_dim;
+            vk->graph_qsa_kv_store(B_Z / 4, B_CONV_Y / 4, gl.qsa_knorm, rope_off,
+                                   gl.qsa_kc, gl.qsa_vc, pos, opts_.max_context, rot_dim, cfg_.rms_norm_eps, Hkv);
+            vk->graph_barrier();
+            vk->graph_qsa_attn(B_QKV / 4, B_CORE / 4, gl.qsa_qnorm, rope_off,
+                               gl.qsa_kc, gl.qsa_vc, pos + 1u, opts_.max_context, Hq / Hkv, rot_dim, cfg_.rms_norm_eps, Hq);
+            vk->graph_barrier();
+            vk->graph_quantize_q8(B_CORE / 4, B_Q8_4K / 48, Hq * cfg_.head_dim);
+            vk->graph_barrier();
+            vk->graph_q4_0_gemv(lw.qsa_o_proj.view, B_Q8_4K, B_DELTA);
+        } else {
+            vk->graph_q4_0_gemv(lw.gdn_in_qkv.view, B_Q8_2K, B_QKV);
+            vk->graph_q4_0_gemv(lw.gdn_in_z.view,   B_Q8_2K, B_Z);
+            vk->graph_barrier();
+            vk->graph_gdn_conv1d(B_QKV / 4, B_CONV_Y / 4, gl.gdn_conv_w, gl.gdn_cstate, QKV_DIM);
+            vk->graph_barrier();
+            vk->graph_gdn_step(B_MIXED / 4, B_CONV_Y / 4, B_Z / 4, B_CORE / 4,
+                               gl.gdn_prm, gl.gdn_rec, H, gdn_flags, cfg_.rms_norm_eps);
+            vk->graph_barrier();
+            vk->graph_quantize_q8(B_CORE / 4, B_Q8_4K / 48, N_VH * cfg_.linear_value_head_dim);
+            vk->graph_barrier();
+            vk->graph_q4_0_gemv(lw.gdn_out_proj.view, B_Q8_4K, B_DELTA);
+        }
+        vk->graph_barrier();
+        vk->graph_hc_mix(B_H / 4, B_INJ / 4, B_DELTA / 4, 0u, H, 2u);
+        vk->graph_barrier();
+
+        // B. MLP HC pre + Router + Shared Expert (chained into SAME submit!)
+        record_hc_pre(gl.mlp_hc_norm, gl.mlp_hc_inject, lw.mlp_hc_down, lw.mlp_hc_up);
+        vk->graph_quantize_q8(B_MIXED / 4, B_Q8_2K / 48, H);
+        vk->graph_barrier();
+
+        vk->graph_q8_0_router(lw.router_q8.data(), lw.router_q8_sc.data(), E, H, B_Q8_2K, B_RLOGITS);
+        vk->graph_q4_0_gemv(lw.shared_gate_proj.view, B_Q8_2K, B_SH_G);
+        vk->graph_q4_0_gemv(lw.shared_up_proj.view,   B_Q8_2K, B_SH_U);
+        vk->graph_barrier();
+        vk->graph_swiglu(B_SH_G / 4, B_SH_U / 4, B_SH_MID / 4, I);
+        vk->graph_barrier();
+        vk->graph_quantize_q8(B_SH_MID / 4, B_Q8_512 / 48, I);
+        vk->graph_barrier();
+        vk->graph_q4_0_gemv(lw.shared_down_proj.view, B_Q8_512, B_SH_OUT);
+
+        // Single per-layer sync to read 256 router logits (1 KB) and dispatch selected top-K experts!
+        auto tm0 = std::chrono::steady_clock::now();
+        vk->graph_submit_and_wait();
+
+        const float* rptr = act + (B_RLOGITS / 4);
+        float max_l = rptr[0];
+        for (uint32_t e = 1; e < E; ++e) if (rptr[e] > max_l) max_l = rptr[e];
+        float rprob[256];
+        float sum_e = 0.0f;
+        for (uint32_t e = 0; e < E; ++e) { rprob[e] = std::exp(rptr[e] - max_l); sum_e += rprob[e]; }
+        uint32_t idx[256];
+        for (uint32_t e = 0; e < E; ++e) idx[e] = e;
+        std::partial_sort(idx, idx + K, idx + E, [&](uint32_t a, uint32_t b) { return rprob[a] > rprob[b]; });
+        float wsum = 0.0f;
+        float* topw_gpu = act + (B_TOPW / 4);
+        for (uint32_t k = 0; k < K; ++k) { topw_gpu[k] = rprob[idx[k]] / sum_e; wsum += topw_gpu[k]; }
+        if (cfg_.norm_topk_prob && wsum > 0.0f) {
+            for (uint32_t k = 0; k < K; ++k) topw_gpu[k] /= wsum;
+        }
+
+        // Parallel UFS 4.0 prefetch ONLY for cold experts NOT already in zero-copy GPU LRU cache!
+        auto io0 = std::chrono::steady_clock::now();
+        std::vector<std::shared_ptr<const ColdExpertBlob>> cold_blobs(K);
+        bool need_upload[16] = {};
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t e = idx[k];
+            if (lw.exp_gu_slot[e] < 0) {
+                uint64_t ckey = (static_cast<uint64_t>(lw.layer_idx) << 16) | static_cast<uint64_t>(e);
+                if (!vk->graph_has_cold_expert(ckey)) need_upload[k] = true;
+            }
+        }
+        #pragma omp parallel for schedule(dynamic) if(K >= 2)
+        for (int kk = 0; kk < static_cast<int>(K); ++kk) {
+            if (need_upload[kk]) {
+                cold_blobs[kk] = cold_store_->get(lw.layer_idx, static_cast<int>(idx[kk]));
+            }
+        }
+        for (uint32_t k = 0; k < K; ++k) {
+            if (need_upload[k]) {
+                uint32_t e = idx[k];
+                uint64_t ckey = (static_cast<uint64_t>(lw.layer_idx) << 16) | static_cast<uint64_t>(e);
+                vk->graph_upload_cold_expert(
+                    ckey,
+                    cold_blobs[k]->ptr("gu", "codes"), static_cast<size_t>(2 * I) * (H / 2),
+                    reinterpret_cast<const uint16_t*>(cold_blobs[k]->ptr("gu", "block_scales")), static_cast<size_t>(2 * I) * (H / 32) * sizeof(uint16_t),
+                    cold_blobs[k]->ptr("dn", "codes"), static_cast<size_t>(H) * (I / 2),
+                    reinterpret_cast<const uint16_t*>(cold_blobs[k]->ptr("dn", "block_scales")), static_cast<size_t>(H) * (I / 32) * sizeof(uint16_t));
+            }
+        }
+        auto io1 = std::chrono::steady_clock::now();
+        prof_.io_ms += std::chrono::duration<double, std::milli>(io1 - io0).count();
+
+        // Dispatch all K routed experts (ZERO-COPY GPU hits!) AND chain directly into layer li+1!
+        vk->graph_begin();
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t e = idx[k];
+            int32_t slot = lw.exp_gu_slot[e];
+            if (slot >= 0) {
+                PackedMatrixView gu_v{};
+                gu_v.fmt = QuantFmt::Q4_0; gu_v.rows = 2 * I; gu_v.cols = H;
+                const auto& gs = lw.gu_slabs.at(static_cast<uint8_t>(QuantFmt::Q4_0));
+                gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
+                gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
+                vk->graph_q4_0_gemv(gu_v, B_Q8_2K, B_EXP_GU + k * EXP_GU_STRIDE);
+            } else {
+                uint64_t ckey = (static_cast<uint64_t>(lw.layer_idx) << 16) | static_cast<uint64_t>(e);
+                vk->graph_dispatch_cold_expert(ckey, false, 2 * I, H, B_Q8_2K, B_EXP_GU + k * EXP_GU_STRIDE);
+            }
+        }
+        vk->graph_barrier();
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t gu_f = (B_EXP_GU + k * EXP_GU_STRIDE) / 4;
+            vk->graph_swiglu(gu_f, gu_f + I, (B_EXP_MID + k * EXP_MID_STRIDE) / 4, I);
+        }
+        vk->graph_barrier();
+        for (uint32_t k = 0; k < K; ++k) {
+            vk->graph_quantize_q8((B_EXP_MID + k * EXP_MID_STRIDE) / 4, (B_EXP_Q8 + k * EXP_Q8_STRIDE) / 48, I);
+        }
+        vk->graph_barrier();
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t e = idx[k];
+            int32_t slot = lw.exp_gu_slot[e];
+            if (slot >= 0) {
+                PackedMatrixView dn_v{};
+                dn_v.fmt = QuantFmt::Q4_0; dn_v.rows = H; dn_v.cols = I;
+                const auto& ds = lw.dn_slabs.at(static_cast<uint8_t>(QuantFmt::Q4_0));
+                int32_t dslot = lw.exp_dn_slot[e];
+                dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
+                dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
+                vk->graph_q4_0_gemv(dn_v, B_EXP_Q8 + k * EXP_Q8_STRIDE, B_EXP_DN + k * H * 4);
+            } else {
+                uint64_t ckey = (static_cast<uint64_t>(lw.layer_idx) << 16) | static_cast<uint64_t>(e);
+                vk->graph_dispatch_cold_expert(ckey, true, H, I, B_EXP_Q8 + k * EXP_Q8_STRIDE, B_EXP_DN + k * H * 4);
+            }
+        }
+        vk->graph_barrier();
+        vk->graph_moe_combine(B_SH_OUT / 4, B_EXP_DN / 4, B_DELTA / 4, B_MIXED / 4,
+                              gl.shared_gate_w, H, K, B_TOPW / 4);
+        vk->graph_barrier();
+        vk->graph_hc_mix(B_H / 4, B_INJ / 4, B_DELTA / 4, 0u, H, 2u);
+        vk->graph_barrier();
+        auto tm1 = std::chrono::steady_clock::now();
+        prof_.moe_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+    }
+
+    // Flush final layer's MoE + HC post and read back h[CH] (32 KB)
+    vk->graph_submit_and_wait();
+
+    std::vector<float> h(CH);
+    std::memcpy(h.data(), act + (B_H / 4), CH * sizeof(float));
+
+    // Final HC mixer + LM Head
+    std::vector<float> h_norm(CH), mix_w(cfg_.hc_lowrank), up_out(CH), h_final(H, 0.0f);
+    const float inv_c = 1.0f / static_cast<float>(C);
+    backend_->rmsnorm_1plus(h.data(), final_hc_norm_.data(), h_norm.data(), CH, cfg_.rms_norm_eps, H);
+    backend_->dense_gemv_f32(final_hc_down_.data(), cfg_.hc_lowrank, CH, h_norm.data(), mix_w.data());
+    for (float& v : mix_w) v = silu_f(v * inv_c);
+    backend_->dense_gemv_f32(final_hc_up_.data(), CH, cfg_.hc_lowrank, mix_w.data(), up_out.data());
+    for (uint32_t c = 0; c < C; ++c) {
+        for (uint32_t d = 0; d < H; ++d) h_final[d] += sigmoid_f(up_out[c * H + d]) * h_norm[c * H + d];
+    }
+    for (uint32_t d = 0; d < H; ++d) h_final[d] *= inv_c;
+
+    auto th0 = std::chrono::steady_clock::now();
+    compute_lm_head(h_final);
+    auto th1 = std::chrono::steady_clock::now();
+    prof_.head_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+    prof_.tokens += 1;
+
+    state_.pos += 1;
+    return logits_;
+}
+
 const std::vector<float>& Qwen4Model::forward_token(int64_t token_id) {
+    if (use_gpu_graph_ && state_.pos < cfg_.indexer_budget) {
+        return forward_token_vulkan_graph(token_id);
+    }
     const uint32_t C = cfg_.hc_count;
     const uint32_t H = cfg_.hidden_size;
     const uint32_t CH = C * H;

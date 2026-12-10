@@ -278,6 +278,21 @@ private:
     std::vector<float> logits_;
     TokenProfile prof_;
 
+    // GPU-resident Vulkan 1.3 OpSDot forward graph offsets (in floats/uint32 into buf_param & state buffers)
+    struct GpuLayerOffsets {
+        uint32_t attn_hc_norm = 0, attn_hc_inject = 0;
+        uint32_t mlp_hc_norm = 0,  mlp_hc_inject = 0;
+        uint32_t shared_gate_w = 0;
+        uint32_t gdn_conv_w = 0, gdn_prm = 0, gdn_cstate = 0, gdn_rec = 0;
+        uint32_t qsa_qnorm = 0, qsa_knorm = 0, qsa_kc = 0, qsa_vc = 0;
+    };
+    bool use_gpu_graph_ = false;
+    std::vector<GpuLayerOffsets> gpu_layers_;
+    uint32_t gpu_rope_base_ = 0; // offset in floats in buf_param: [max_ctx * 2 * rot_dim]
+
+    void init_gpu_graph();
+    const std::vector<float>& forward_token_vulkan_graph(int64_t token_id);
+
     void load_packed_linear(const SafetensorsFile& st, const std::string& prefix,
                             const JsonValue& lin_meta, int layer_idx, const std::string& sub,
                             PackedLinear& out);

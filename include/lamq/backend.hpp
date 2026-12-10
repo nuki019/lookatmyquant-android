@@ -127,6 +127,48 @@ public:
     void rmsnorm_gated(const float* x, const float* gate, const float* w, float* y,
                        uint32_t dim, float eps, bool use_silu = false) override;
 
+    // GPU-resident Vulkan 1.3 OpSDot forward graph API (eliminates per-op CPU syncs!)
+    bool has_gpu_graph() const;
+    void graph_init_buffers(size_t param_bytes, size_t conv_state_bytes, size_t rec_state_bytes, size_t kv_cache_bytes);
+    void graph_reset_state();
+    float* graph_act_ptr();
+    float* graph_param_ptr();
+    uint32_t graph_align(uint32_t bytes) const;
+    void graph_begin();
+    void graph_barrier();
+    void graph_submit_and_wait();
+
+    void graph_quantize_q8(uint32_t src_f32_off, uint32_t dst_blk_off, uint32_t cols);
+    void graph_rmsnorm(uint32_t src_off, uint32_t dst_off, uint32_t w_off, uint32_t groups,
+                       uint32_t group_size, float eps, bool w_broadcast);
+    void graph_hc_mix(uint32_t h_off, uint32_t up_off, uint32_t vec_off, uint32_t inj_off,
+                      uint32_t H, uint32_t mode);
+    void graph_swiglu(uint32_t a_off, uint32_t b_off, uint32_t dst_off, uint32_t count);
+    void graph_moe_combine(uint32_t sh_out_off, uint32_t exp_dn_off, uint32_t dst_off,
+                           uint32_t x_off, uint32_t sh_gate_w_off, uint32_t H, uint32_t K, uint32_t topw_off);
+    void graph_gdn_conv1d(uint32_t qkv_off, uint32_t y_off, uint32_t w_off, uint32_t st_off, uint32_t qkv_dim);
+    void graph_gdn_step(uint32_t x_off, uint32_t y_off, uint32_t z_off, uint32_t core_off,
+                        uint32_t prm_off, uint32_t rec_off, uint32_t H, uint32_t flags, float eps);
+    void graph_qsa_kv_store(uint32_t k_off, uint32_t v_off, uint32_t knorm_off, uint32_t rope_off,
+                            uint32_t kc_off, uint32_t vc_off, uint32_t pos, uint32_t max_ctx,
+                            uint32_t rot_dim, float eps, uint32_t Hkv);
+    void graph_qsa_attn(uint32_t q_off, uint32_t out_off, uint32_t qnorm_off, uint32_t rope_off,
+                        uint32_t kc_off, uint32_t vc_off, uint32_t seq_len, uint32_t max_ctx,
+                        uint32_t rep, uint32_t rot_dim, float eps, uint32_t Hq);
+    void graph_q4_0_gemv(const PackedMatrixView& W, uint32_t q8_byte_off, uint32_t y_byte_off);
+    void graph_q8_0_router(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
+                           uint32_t q8_byte_off, uint32_t y_byte_off);
+    // Zero-copy GPU-resident LRU cache for cold MoE experts (eliminates per-token transient memcpy!)
+    void graph_set_cold_cache_bytes(size_t max_bytes);
+    bool graph_has_cold_expert(uint64_t key) const;
+    void graph_upload_cold_expert(uint64_t key,
+                                  const uint8_t* gu_codes, size_t gu_codes_sz,
+                                  const uint16_t* gu_sc,   size_t gu_sc_sz,
+                                  const uint8_t* dn_codes, size_t dn_codes_sz,
+                                  const uint16_t* dn_sc,   size_t dn_sc_sz);
+    void graph_dispatch_cold_expert(uint64_t key, bool is_dn, uint32_t rows, uint32_t cols,
+                                    uint32_t q8_byte_off, uint32_t y_byte_off);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,0 +1,45 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GPU-resident Qwen4 RMSNorm (1 + w) with optional group_size
+// 1 workgroup per group; local_size_x = 64
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ActBuf    { float act[]; };
+layout(set = 0, binding = 1) readonly buffer WeightBuf { float w[]; };
+
+layout(push_constant) uniform Push {
+    uint src_off;    // offset in floats into act[]
+    uint dst_off;    // offset in floats into act[]
+    uint w_off;      // offset in floats into w[]
+    uint group_size; // dim per group (e.g. 8192, 2048, 256)
+    float eps;
+    uint w_broadcast;// 1 if w[] is shared across groups (e.g. per-head q_norm/k_norm)
+} pc;
+
+shared float sred[8];
+
+void main() {
+    uint g = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint gs = pc.group_size;
+    uint sbase = pc.src_off + g * gs;
+    uint dbase = pc.dst_off + g * gs;
+    uint wbase = pc.w_off + (pc.w_broadcast != 0u ? 0u : g * gs);
+
+    float ss = 0.0;
+    for (uint i = tid; i < gs; i += 64u) {
+        float v = act[sbase + i];
+        ss += v * v;
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+    float inv = inversesqrt(tot / float(gs) + pc.eps);
+
+    for (uint i = tid; i < gs; i += 64u) {
+        act[dbase + i] = (act[sbase + i] * inv) * (1.0 + w[wbase + i]);
+    }
+}

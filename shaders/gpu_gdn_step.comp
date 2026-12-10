@@ -1,0 +1,127 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GPU-resident GDN full head step (1 workgroup per value head, 32 workgroups x 64 lanes):
+// 1. a_p = dot(in_a[h], x), b_p = dot(in_b[h], x) -> beta, dec
+// 2. L2-normalize q[kh], k[kh] into shared memory
+// 3. FP16 recurrent state [128, 128] read-modify-write (packed uint32 = 2x FP16, 100% coalesced!)
+// 4. Gated RMSNorm(oh, z[h], norm_w, use_silu) -> core[h]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ActBuf    { float act[]; };     // x, y(conv_out), z, core
+layout(set = 0, binding = 1) readonly buffer ParamBuf { float prm[]; }; // packed: in_a[32*H], in_b[32*H], A_log[32], dt_bias[32], norm_w[128]
+layout(set = 0, binding = 2) buffer RecBuf    { uint  rec_u32[]; }; // FP16 [32, 128, 128] as uint32 [32, 128, 64]
+
+layout(push_constant) uniform Push {
+    uint x_off;      // offset in floats of x[H] in act[]
+    uint y_off;      // offset in floats of conv_out y[QKV_DIM] in act[]
+    uint z_off;      // offset in floats of z[VAL_DIM] in act[]
+    uint core_off;   // offset in floats of core[VAL_DIM] in act[]
+    uint prm_off;    // base offset in floats of layer params in prm[]
+    uint rec_off;    // base offset in uint32 of layer rec_state in rec_u32[]
+    uint H;          // 2048
+    uint flags;      // bit0: use_silu, bits[8..15]: N_KH(16), bits[16..23]: N_VH(32)
+    float eps;
+} pc;
+
+shared float sred[8];
+shared float sq[128];
+shared float sk[128];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = v;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint h   = gl_WorkGroupID.x;    // 0..31
+    uint tid = gl_LocalInvocationID.x; // 0..63 (handles dv = 2*tid, 2*tid+1)
+    uint H   = pc.H;
+    uint N_KH = (pc.flags >> 8u) & 0xFFu;
+    uint N_VH = (pc.flags >> 16u) & 0xFFu;
+    uint use_silu = pc.flags & 1u;
+    uint rep = N_VH / N_KH;
+    uint kh  = h / rep;
+    uint KEY_DIM = N_KH * 128u;
+
+    // Param layout inside prm[prm_off..]:
+    // [0 .. N_VH*H)           : in_a
+    // [N_VH*H .. 2*N_VH*H)    : in_b
+    // [2*N_VH*H .. +N_VH)     : A_log
+    // [2*N_VH*H+N_VH .. +N_VH): dt_bias
+    // [2*N_VH*H+2*N_VH ..+128): norm_w
+    uint off_a = pc.prm_off + h * H;
+    uint off_b = pc.prm_off + N_VH * H + h * H;
+    uint off_meta = pc.prm_off + 2u * N_VH * H;
+
+    float pa = 0.0, pb = 0.0;
+    for (uint i = tid; i < H; i += 64u) {
+        float xv = act[pc.x_off + i];
+        pa += prm[off_a + i] * xv;
+        pb += prm[off_b + i] * xv;
+    }
+    float a_p = wg_sum(pa);
+    float b_p = wg_sum(pb);
+
+    float A_log   = prm[off_meta + h];
+    float dt_bias = prm[off_meta + N_VH + h];
+    float beta = 1.0 / (1.0 + exp(-b_p));
+    float sp_in = a_p + dt_bias;
+    float sp = (sp_in > 20.0) ? sp_in : log(1.0 + exp(sp_in));
+    float dec = exp(-exp(A_log) * sp);
+
+    // L2 normalize q[kh] and k[kh] (128 floats -> 2 per lane)
+    uint d0 = 2u * tid;
+    uint d1 = d0 + 1u;
+    float q0 = act[pc.y_off + kh * 128u + d0];
+    float q1 = act[pc.y_off + kh * 128u + d1];
+    float k0 = act[pc.y_off + KEY_DIM + kh * 128u + d0];
+    float k1 = act[pc.y_off + KEY_DIM + kh * 128u + d1];
+
+    float qss = wg_sum(q0 * q0 + q1 * q1);
+    float kss = wg_sum(k0 * k0 + k1 * k1);
+    float qi = (1.0 / sqrt(128.0)) * inversesqrt(qss + 1e-6);
+    float ki = inversesqrt(kss + 1e-6);
+    sq[d0] = q0 * qi; sq[d1] = q1 * qi;
+    sk[d0] = k0 * ki; sk[d1] = k1 * ki;
+    barrier();
+
+    // Pass 1: kv_mem = sum_dk (S[dk, dv] * dec) * k[dk]
+    uint sbase = pc.rec_off + h * (128u * 64u);
+    vec2 kv_mem = vec2(0.0);
+    for (uint dk = 0u; dk < 128u; ++dk) {
+        vec2 sv = unpackHalf2x16(rec_u32[sbase + dk * 64u + tid]);
+        kv_mem += sv * (sk[dk] * dec);
+    }
+
+    uint vbase = pc.y_off + 2u * KEY_DIM + h * 128u;
+    vec2 vh = vec2(act[vbase + d0], act[vbase + d1]);
+    vec2 delta = (vh - kv_mem) * beta;
+
+    // Pass 2: S[dk, dv] = S[dk, dv] * dec + delta * k[dk]; oh += S * q[dk]
+    vec2 oh = vec2(0.0);
+    for (uint dk = 0u; dk < 128u; ++dk) {
+        uint idx = sbase + dk * 64u + tid;
+        vec2 sv = unpackHalf2x16(rec_u32[idx]) * dec + delta * sk[dk];
+        rec_u32[idx] = packHalf2x16(sv);
+        oh += sv * sq[dk];
+    }
+
+    // Gated RMSNorm over oh[0..127]
+    float oss = wg_sum(oh.x * oh.x + oh.y * oh.y);
+    float oinv = inversesqrt(oss / 128.0 + pc.eps);
+    uint nw_off = off_meta + 2u * N_VH;
+    vec2 nw = vec2(prm[nw_off + d0], prm[nw_off + d1]);
+    vec2 zv = vec2(act[pc.z_off + h * 128u + d0], act[pc.z_off + h * 128u + d1]);
+    vec2 sig = vec2(1.0) / (vec2(1.0) + exp(-zv));
+    vec2 gate = (use_silu != 0u) ? (zv * sig) : sig;
+    vec2 res = (oh * oinv) * nw * gate;
+
+    act[pc.core_off + h * 128u + d0] = res.x;
+    act[pc.core_off + h * 128u + d1] = res.y;
+}

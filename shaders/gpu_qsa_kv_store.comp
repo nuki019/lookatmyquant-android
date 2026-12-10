@@ -1,0 +1,73 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GPU-resident QSA K-norm + partial RoPE + FP16 KV Cache append
+// Dispatched with groups_x = Hkv (2), local_size_x = 64 (each lane handles 4 dims of D=256)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ActBuf   { float act[]; };    // k_raw, v_raw
+layout(set = 0, binding = 1) readonly buffer ParamBuf { float prm[]; };    // k_norm[256], rope_cos[rot_dim], rope_sin[rot_dim]
+layout(set = 0, binding = 2) writeonly buffer KvBuf   { uint  kv_u32[]; }; // FP16 K and V caches as uint32 pairs
+
+layout(push_constant) uniform Push {
+    uint k_off;      // offset in floats of k_raw[Hkv*256] in act[]
+    uint v_off;      // offset in floats of v_raw[Hkv*256] in act[]
+    uint knorm_off;  // offset in floats of k_norm[256] in prm[]
+    uint rope_off;   // offset in floats of [cos(rot_dim), sin(rot_dim)] in prm[]
+    uint k_cache_off;// base offset in uint32 of layer K cache in kv_u32[]
+    uint v_cache_off;// base offset in uint32 of layer V cache in kv_u32[]
+    uint pos;        // current token position
+    uint max_ctx;    // max_context stride
+    uint rot_dim;    // 64
+    float eps;
+} pc;
+
+shared float sred[8];
+shared float sk[256];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Load k_raw[h, 0..255] -> compute RMSNorm(1+w)
+    float ss = 0.0;
+    for (uint i = tid; i < 256u; i += 64u) {
+        float v = act[pc.k_off + h * 256u + i];
+        sk[i] = v;
+        ss += v * v;
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+    float inv = inversesqrt(tot / 256.0 + pc.eps);
+    barrier();
+
+    for (uint i = tid; i < 256u; i += 64u) {
+        sk[i] = (sk[i] * inv) * (1.0 + prm[pc.knorm_off + i]);
+    }
+    barrier();
+
+    // Partial RoPE on first rot_dim (64) elements (half = 32)
+    uint half_r = pc.rot_dim >> 1u;
+    if (tid < half_r) {
+        float x0 = sk[tid];
+        float x1 = sk[tid + half_r];
+        float c0 = prm[pc.rope_off + tid];
+        float s0 = prm[pc.rope_off + pc.rot_dim + tid];
+        float c1 = prm[pc.rope_off + tid + half_r];
+        float s1 = prm[pc.rope_off + pc.rot_dim + tid + half_r];
+        sk[tid]          = x0 * c0 - x1 * s0;
+        sk[tid + half_r] = x1 * c1 + x0 * s1;
+    }
+    barrier();
+
+    // Write K and V into FP16 cache [h, pos, 128 uint32 pairs]
+    uint slot = (h * pc.max_ctx + pc.pos) * 128u;
+    for (uint p = tid; p < 128u; p += 64u) {
+        kv_u32[pc.k_cache_off + slot + p] = packHalf2x16(vec2(sk[2u * p], sk[2u * p + 1u]));
+        uint vb = pc.v_off + h * 256u + 2u * p;
+        kv_u32[pc.v_cache_off + slot + p] = packHalf2x16(vec2(act[vb], act[vb + 1u]));
+    }
+}

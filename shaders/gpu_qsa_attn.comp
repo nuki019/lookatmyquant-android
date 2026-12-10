@@ -1,0 +1,117 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GPU-resident QSA Q-norm + partial RoPE + Online-Softmax GQA Attention + Sigmoid Gate
+// Dispatched with groups_x = Hq (16), local_size_x = 64 (1 workgroup per query head)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ActBuf    { float act[]; };     // q_raw (in), attn_out (out)
+layout(set = 0, binding = 1) readonly buffer ParamBuf { float prm[]; }; // q_norm[256], rope[cos, sin]
+layout(set = 0, binding = 2) readonly buffer KvBuf    { uint  kv_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint q_off;      // offset in floats of q_raw[Hq * 512] in act[]
+    uint out_off;    // offset in floats of attn_out[Hq * 256] in act[]
+    uint qnorm_off;  // offset in floats of q_norm[256] in prm[]
+    uint rope_off;   // offset in floats of [cos(rot_dim), sin(rot_dim)] in prm[]
+    uint k_cache_off;// base offset in uint32 of layer K cache
+    uint v_cache_off;// base offset in uint32 of layer V cache
+    uint seq_len;    // pos + 1
+    uint max_ctx;
+    uint rep_rot;    // low 16 bits: rep (Hq/Hkv=8), high 16 bits: rot_dim (64)
+    float eps;
+} pc;
+
+shared float sred[8];
+shared float sq[256];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = v;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint h   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint rep = pc.rep_rot & 0xFFFFu;
+    uint rot_dim = pc.rep_rot >> 16u;
+    uint kvh = h / rep;
+
+    uint qsrc = pc.q_off + h * 512u;
+    float ss = 0.0;
+    for (uint i = tid; i < 256u; i += 64u) {
+        float v = act[qsrc + i];
+        sq[i] = v;
+        ss += v * v;
+    }
+    float tot = wg_sum(ss);
+    float inv = inversesqrt(tot / 256.0 + pc.eps);
+    for (uint i = tid; i < 256u; i += 64u) {
+        sq[i] = (sq[i] * inv) * (1.0 + prm[pc.qnorm_off + i]);
+    }
+    barrier();
+
+    uint half_r = rot_dim >> 1u;
+    if (tid < half_r) {
+        float x0 = sq[tid];
+        float x1 = sq[tid + half_r];
+        float c0 = prm[pc.rope_off + tid];
+        float s0 = prm[pc.rope_off + rot_dim + tid];
+        float c1 = prm[pc.rope_off + tid + half_r];
+        float s1 = prm[pc.rope_off + rot_dim + tid + half_r];
+        sq[tid]          = x0 * c0 - x1 * s0;
+        sq[tid + half_r] = x1 * c1 + x0 * s1;
+    }
+    barrier();
+
+    // Online softmax attention over t = 0..seq_len-1
+    // Each lane tid holds 4 output dims: 2*tid, 2*tid+1, 2*(tid+64), 2*(tid+64)+1
+    vec2 q0 = vec2(sq[2u * tid], sq[2u * tid + 1u]);
+    vec2 q1 = vec2(sq[2u * (tid + 64u)], sq[2u * (tid + 64u) + 1u]);
+    vec2 o0 = vec2(0.0);
+    vec2 o1 = vec2(0.0);
+    float m_max = -1e30;
+    float l_sum = 0.0;
+    const float scale = 1.0 / 16.0; // 1 / sqrt(256)
+
+    uint kv_head_base = kvh * pc.max_ctx * 128u;
+    for (uint t = 0u; t < pc.seq_len; ++t) {
+        uint slot = kv_head_base + t * 128u;
+        vec2 k0 = unpackHalf2x16(kv_u32[pc.k_cache_off + slot + tid]);
+        vec2 k1 = unpackHalf2x16(kv_u32[pc.k_cache_off + slot + tid + 64u]);
+        float s = wg_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+
+        float m_new = max(m_max, s);
+        float alpha = exp(m_max - m_new);
+        float beta  = exp(s - m_new);
+        l_sum = l_sum * alpha + beta;
+        m_max = m_new;
+
+        vec2 v0 = unpackHalf2x16(kv_u32[pc.v_cache_off + slot + tid]);
+        vec2 v1 = unpackHalf2x16(kv_u32[pc.v_cache_off + slot + tid + 64u]);
+        o0 = o0 * alpha + v0 * beta;
+        o1 = o1 * alpha + v1 * beta;
+    }
+
+    float inv_l = 1.0 / max(l_sum, 1e-20);
+    o0 *= inv_l;
+    o1 *= inv_l;
+
+    // Multiply by sigmoid(gate)
+    uint gsrc = qsrc + 256u;
+    vec2 g0 = vec2(act[gsrc + 2u * tid], act[gsrc + 2u * tid + 1u]);
+    vec2 g1 = vec2(act[gsrc + 2u * (tid + 64u)], act[gsrc + 2u * (tid + 64u) + 1u]);
+    o0 *= vec2(1.0) / (vec2(1.0) + exp(-g0));
+    o1 *= vec2(1.0) / (vec2(1.0) + exp(-g1));
+
+    uint odst = pc.out_off + h * 256u;
+    act[odst + 2u * tid]               = o0.x;
+    act[odst + 2u * tid + 1u]          = o0.y;
+    act[odst + 2u * (tid + 64u)]       = o1.x;
+    act[odst + 2u * (tid + 64u) + 1u]  = o1.y;
+}

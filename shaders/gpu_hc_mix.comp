@@ -1,0 +1,74 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// GPU-resident Qwen4 Hyper-Connections (C=4 streams, H=2048, CH=8192)
+// Mode 0 (hc_mid_and_inj, dispatch 5 workgroups x 64):
+//   wg 0..3: inj[c] = 2.0 * sigmoid(dot(inject_w[c, 0..8191], h_norm[0..8191]) * 0.25) -> act[vec_off + c]
+//   wg 4:    mix_w[i] = silu(mix_w[i] * 0.25) in-place at act[up_off + i] (i in 0..255)
+// Mode 1 (hc_pre_mix, dispatch H/64 workgroups x 64):
+//   mixed_out[d] = 0.25 * sum_{c=0..3} sigmoid(up_out[c*H+d]) * h_norm[c*H+d]
+// Mode 2 (hc_post_add, dispatch H/64 workgroups x 64):
+//   h[c*H+d] += inj[c] * delta[d]  (inj[0..3] at act[up_off], delta at act[vec_off])
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ActBuf    { float act[]; };
+layout(set = 0, binding = 1) readonly buffer ParamBuf { float prm[]; };
+
+layout(push_constant) uniform Push {
+    uint h_off;      // mode 0/1: h_norm_off; mode 2: h_off
+    uint up_off;     // mode 0: mix_w_off; mode 1: up_out_off; mode 2: inj_off
+    uint vec_off;    // mode 0: inj_off; mode 1: mixed_out_off; mode 2: delta_off
+    uint inj_off;    // mode 0: inject_w_off in prm[]
+    uint H;          // 2048
+    uint mode;       // 0, 1, 2
+} pc;
+
+shared float sred[8];
+
+void main() {
+    uint H = pc.H;
+    const float inv_c = 0.25;
+
+    if (pc.mode == 0u) {
+        uint wg  = gl_WorkGroupID.x;
+        uint tid = gl_LocalInvocationID.x;
+        if (wg < 4u) {
+            uint CH = 4u * H;
+            uint wbase = pc.inj_off + wg * CH;
+            float p = 0.0;
+            for (uint i = tid; i < CH; i += 64u) {
+                p += prm[wbase + i] * act[pc.h_off + i];
+            }
+            p = subgroupAdd(p);
+            if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = p;
+            barrier();
+            if (tid == 0u) {
+                float tot = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+                act[pc.vec_off + wg] = 2.0 / (1.0 + exp(-(tot * inv_c)));
+            }
+        } else if (wg == 4u) {
+            for (uint i = tid; i < 256u; i += 64u) {
+                float v = act[pc.up_off + i] * inv_c;
+                act[pc.up_off + i] = v / (1.0 + exp(-v));
+            }
+        }
+    } else if (pc.mode == 1u) {
+        uint d = gl_GlobalInvocationID.x;
+        if (d >= H) return;
+        float acc = 0.0;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint idx = c * H + d;
+            float sig = 1.0 / (1.0 + exp(-act[pc.up_off + idx]));
+            acc += sig * act[pc.h_off + idx];
+        }
+        act[pc.vec_off + d] = acc * inv_c;
+    } else {
+        uint d = gl_GlobalInvocationID.x;
+        if (d >= H) return;
+        float dv = act[pc.vec_off + d];
+        for (uint c = 0u; c < 4u; ++c) {
+            act[pc.h_off + c * H + d] += act[pc.up_off + c] * dv;
+        }
+    }
+}
