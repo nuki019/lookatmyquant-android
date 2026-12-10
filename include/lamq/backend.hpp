@@ -20,11 +20,12 @@ struct PackedMatrixView {
     const uint16_t* dense_u16 = nullptr;
     DType dense_dtype = DType::BF16;
 
-    // For RTR / LM / NVFP4R
+    // For RTR / LM / NVFP4R / Q4_0
     const uint8_t* codes = nullptr;
     size_t codes_bytes = 0;
     const float* scales_f32 = nullptr;   // [rows] converted to f32 (or nullptr if scales_f16 used)
     const uint16_t* scales_f16 = nullptr;// [rows] fp16 scales (zero-copy from safetensors/cold blob)
+    const uint8_t* q4_8x4 = nullptr;     // llama.cpp-style 1-stream interleaved Q4_0_8x4 [(rows/8)*(cols/32)*144B]
     const float* lut = nullptr;          // [4096] for RTR, [2^k] for LM
     size_t lut_entries = 0;
 
@@ -100,6 +101,8 @@ public:
 
     // Pre-quantized Q8_0 activation helpers (avoids redundant per-matrix quantization in MoE/GDN/QSA)
     static void quantize_q8_0(const float* x, uint32_t cols, Q8Vec& out);
+    static void repack_q4_0_to_8x4(const uint8_t* codes, const uint16_t* scales_f16,
+                                   uint32_t rows, uint32_t cols, uint8_t* dst_8x4, bool allow_omp = true);
     void q4_0_gemv_prequant(const PackedMatrixView& W, const Q8Vec& qx, float* y, bool allow_omp = true);
     void q4_0_gemv_prequant_pair(const PackedMatrixView& W0, const PackedMatrixView& W1,
                                  const Q8Vec& qx, float* y0, float* y1);

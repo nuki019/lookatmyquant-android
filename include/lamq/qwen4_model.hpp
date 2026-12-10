@@ -98,6 +98,7 @@ struct PackedLinear {
     std::vector<float> lora_A_owned;
     std::vector<float> lora_B_owned;
     std::vector<float> lut_owned;
+    std::vector<uint8_t> q4_8x4_owned;
 };
 
 struct ExpertSlab {
@@ -118,6 +119,8 @@ struct ExpertSlab {
     size_t bscales_expert_stride = 0;
     size_t sin_bits_stride = 0;
     size_t sout_bits_stride = 0;
+    std::vector<uint8_t> q4_8x4_owned;
+    size_t q4_8x4_expert_stride = 0;
 };
 
 struct LayerWeights {

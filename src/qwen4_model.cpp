@@ -25,8 +25,27 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace lamq {
+
+namespace {
+inline void release_mmap_pages(const void* ptr, size_t nbytes) {
+#if !defined(_WIN32)
+    if (!ptr || nbytes < 8192) return;
+    constexpr uintptr_t kPage = 4096;
+    uintptr_t a = (reinterpret_cast<uintptr_t>(ptr) + kPage - 1) & ~(kPage - 1);
+    uintptr_t b = (reinterpret_cast<uintptr_t>(ptr) + nbytes) & ~(kPage - 1);
+    if (b > a) {
+        ::madvise(reinterpret_cast<void*>(a), static_cast<size_t>(b - a), MADV_DONTNEED);
+    }
+#else
+    (void)ptr; (void)nbytes;
+#endif
+}
+} // namespace
 
 namespace {
 
@@ -260,6 +279,17 @@ void Qwen4Model::load_packed_linear(
         out.view.codes = st.data_ptr(prefix + "codes");
         out.view.codes_bytes = static_cast<size_t>(st.meta(prefix + "codes").nbytes);
         out.view.scales_f16 = reinterpret_cast<const uint16_t*>(st.data_ptr(prefix + "block_scales"));
+        if (dynamic_cast<CpuNeonBackend*>(backend_.get()) != nullptr && (out.view.cols & 31u) == 0) {
+            size_t r8 = (out.view.rows + 7u) / 8u;
+            size_t nb = out.view.cols / 32u;
+            out.q4_8x4_owned.resize(r8 * nb * 144u);
+            CpuNeonBackend::repack_q4_0_to_8x4(out.view.codes, out.view.scales_f16,
+                                               out.view.rows, out.view.cols,
+                                               out.q4_8x4_owned.data(), true);
+            out.view.q4_8x4 = out.q4_8x4_owned.data();
+            release_mmap_pages(out.view.codes, out.view.codes_bytes);
+            release_mmap_pages(out.view.scales_f16, static_cast<size_t>(st.meta(prefix + "block_scales").nbytes));
+        }
     } else if (out.view.fmt == QuantFmt::NVFP4R) {
         out.view.codes = st.data_ptr(prefix + "codes");
         out.view.codes_bytes = static_cast<size_t>(st.meta(prefix + "codes").nbytes);
@@ -386,8 +416,33 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
     }
     ple_reader_.open(model_dir, global_luts_);
 
-    // 4. Cold expert LRU store
-    cold_store_ = std::make_unique<ColdExpertLRUStore>(opts.cold_lru_mb * 1024ULL * 1024ULL);
+    // 4. Cold expert LRU store (auto-cap against MemAvailable on Android to prevent ZRAM swap thrashing!)
+    size_t effective_lru_mb = opts.cold_lru_mb;
+#if defined(__ANDROID__)
+    if (dynamic_cast<CpuNeonBackend*>(backend_.get()) != nullptr && effective_lru_mb > 512) {
+        std::ifstream mfs("/proc/meminfo");
+        std::string key;
+        size_t kb = 0;
+        while (mfs >> key) {
+            if (key == "MemAvailable:") {
+                if (mfs >> kb) {
+                    size_t avail_mb = kb / 1024;
+                    // Reserve ~4.2 GB for hot Q4_0_8x4 weights (~3.6 GB) + KV/activations + Android headroom
+                    size_t safe_lru_mb = (avail_mb > 4712) ? (avail_mb - 4200) : 512;
+                    if (effective_lru_mb > safe_lru_mb) {
+                        effective_lru_mb = safe_lru_mb;
+                    }
+                }
+                break;
+            }
+            mfs.ignore(256, '\n');
+        }
+    }
+#endif
+    cold_store_ = std::make_unique<ColdExpertLRUStore>(effective_lru_mb * 1024ULL * 1024ULL);
+    if (dynamic_cast<CpuNeonBackend*>(backend_.get()) != nullptr) {
+        cold_store_->set_repack_q4_8x4(true);
+    }
 
     // 5. Load all layers
     layers_.resize(cfg_.num_hidden_layers);
@@ -537,6 +592,24 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                 if (fmt == QuantFmt::Q4_0) {
                     slab.scales_f16 = reinterpret_cast<const uint16_t*>(lw.packed_st.data_ptr(pfx + "block_scales"));
                     slab.scales_expert_stride = static_cast<size_t>(rows) * (cols / 32);
+                    if (dynamic_cast<CpuNeonBackend*>(backend_.get()) != nullptr && (cols & 31u) == 0 && slab.codes_expert_stride > 0) {
+                        size_t codes_total = static_cast<size_t>(lw.packed_st.meta(pfx + "codes").nbytes);
+                        size_t scales_total = static_cast<size_t>(lw.packed_st.meta(pfx + "block_scales").nbytes);
+                        size_t num_exp = codes_total / slab.codes_expert_stride;
+                        slab.q4_8x4_expert_stride = static_cast<size_t>((rows + 7u) / 8u) * (cols / 32u) * 144u;
+                        slab.q4_8x4_owned.resize(num_exp * slab.q4_8x4_expert_stride);
+                        #pragma omp parallel for schedule(static) if(num_exp >= 4)
+                        for (int64_t ei = 0; ei < static_cast<int64_t>(num_exp); ++ei) {
+                            CpuNeonBackend::repack_q4_0_to_8x4(
+                                slab.codes + static_cast<size_t>(ei) * slab.codes_expert_stride,
+                                slab.scales_f16 + static_cast<size_t>(ei) * slab.scales_expert_stride,
+                                rows, cols,
+                                slab.q4_8x4_owned.data() + static_cast<size_t>(ei) * slab.q4_8x4_expert_stride,
+                                false);
+                        }
+                        release_mmap_pages(slab.codes, codes_total);
+                        release_mmap_pages(slab.scales_f16, scales_total);
+                    }
                 } else if (fmt == QuantFmt::NVFP4R) {
                     slab.block_scales = lw.packed_st.data_ptr(pfx + "block_scales");
                     slab.bscales_expert_stride = static_cast<size_t>(rows) * (cols / 16);
@@ -561,7 +634,7 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                         slab.sout_bits_stride = (rows + 7) / 8;
                     }
                 }
-                slabs.emplace(fid, slab);
+                slabs.emplace(fid, std::move(slab));
             };
 
             if (fmts_json.is_object()) {
@@ -1312,6 +1385,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 gu_v.lut   = gs.lut;
                 if (gu_fmt == QuantFmt::Q4_0) {
                     gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
+                    if (!gs.q4_8x4_owned.empty()) {
+                        gu_v.q4_8x4 = gs.q4_8x4_owned.data() + static_cast<size_t>(slot) * gs.q4_8x4_expert_stride;
+                    }
                     gu_v.x_is_prerotated = false;
                 } else if (gu_fmt == QuantFmt::NVFP4R) {
                     gu_v.block_scales = gs.block_scales + static_cast<size_t>(slot) * gs.bscales_expert_stride;
@@ -1333,6 +1409,7 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 gu_v.lut   = resolve_lut(lw.lut_overrides_gu, gu_fmt);
                 if (gu_fmt == QuantFmt::Q4_0) {
                     gu_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("gu", "block_scales"));
+                    gu_v.q4_8x4 = cblob->gu_q4_8x4;
                     gu_v.x_is_prerotated = false;
                 } else if (gu_fmt == QuantFmt::NVFP4R) {
                     gu_v.block_scales = cblob->ptr("gu", "block_scales");
@@ -1376,6 +1453,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 dn_v.lut   = ds.lut;
                 if (dn_fmt == QuantFmt::Q4_0) {
                     dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
+                    if (!ds.q4_8x4_owned.empty()) {
+                        dn_v.q4_8x4 = ds.q4_8x4_owned.data() + static_cast<size_t>(dslot) * ds.q4_8x4_expert_stride;
+                    }
                 } else if (dn_fmt == QuantFmt::NVFP4R) {
                     dn_v.block_scales = ds.block_scales + static_cast<size_t>(dslot) * ds.bscales_expert_stride;
                     dn_v.outer = ds.outer[dslot];
@@ -1399,6 +1479,7 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 dn_v.lut   = resolve_lut(lw.lut_overrides_dn, dn_fmt);
                 if (dn_fmt == QuantFmt::Q4_0) {
                     dn_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("dn", "block_scales"));
+                    dn_v.q4_8x4 = cblob->dn_q4_8x4;
                 } else if (dn_fmt == QuantFmt::NVFP4R) {
                     dn_v.block_scales = cblob->ptr("dn", "block_scales");
                     dn_v.outer = *reinterpret_cast<const float*>(cblob->ptr("dn", "outer"));
@@ -1617,12 +1698,30 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
 void Qwen4Model::compute_lm_head(const std::vector<float>& h_final) {
     std::fill(logits_.begin(), logits_.end(), -1e30f);
     std::vector<std::vector<float>> parts(head_buckets_.size());
-    backend_->begin_batch();
-    for (size_t b = 0; b < head_buckets_.size(); ++b) {
-        parts[b].resize(head_buckets_[b].rows.size());
-        backend_->packed_gemv(head_buckets_[b].lin.view, h_final.data(), parts[b].data());
+    auto* cpu_be = dynamic_cast<CpuNeonBackend*>(backend_.get());
+    if (cpu_be) {
+        thread_local Q8Vec q_hf;
+        bool has_q4 = false;
+        for (const auto& hb : head_buckets_) {
+            if (hb.lin.view.fmt == QuantFmt::Q4_0) { has_q4 = true; break; }
+        }
+        if (has_q4) CpuNeonBackend::quantize_q8_0(h_final.data(), cfg_.hidden_size, q_hf);
+        for (size_t b = 0; b < head_buckets_.size(); ++b) {
+            parts[b].resize(head_buckets_[b].rows.size());
+            if (head_buckets_[b].lin.view.fmt == QuantFmt::Q4_0) {
+                cpu_be->q4_0_gemv_prequant(head_buckets_[b].lin.view, q_hf, parts[b].data(), true);
+            } else {
+                cpu_be->packed_gemv(head_buckets_[b].lin.view, h_final.data(), parts[b].data());
+            }
+        }
+    } else {
+        backend_->begin_batch();
+        for (size_t b = 0; b < head_buckets_.size(); ++b) {
+            parts[b].resize(head_buckets_[b].rows.size());
+            backend_->packed_gemv(head_buckets_[b].lin.view, h_final.data(), parts[b].data());
+        }
+        backend_->flush_batch();
     }
-    backend_->flush_batch();
     for (size_t b = 0; b < head_buckets_.size(); ++b) {
         for (size_t i = 0; i < head_buckets_[b].rows.size(); ++i) {
             logits_[static_cast<size_t>(head_buckets_[b].rows[i])] = parts[b][i];
@@ -2491,13 +2590,21 @@ void Qwen4Model::forward_tokens_batch(const int64_t* token_ids, uint32_t M,
                     int32_t dslot = lw.exp_dn_slot[e];
                     gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
                     gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
+                    if (!gs.q4_8x4_owned.empty()) {
+                        gu_v.q4_8x4 = gs.q4_8x4_owned.data() + static_cast<size_t>(slot) * gs.q4_8x4_expert_stride;
+                    }
                     dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
                     dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
+                    if (!ds.q4_8x4_owned.empty()) {
+                        dn_v.q4_8x4 = ds.q4_8x4_owned.data() + static_cast<size_t>(dslot) * ds.q4_8x4_expert_stride;
+                    }
                 } else {
                     gu_v.codes = cblob->ptr("gu", "codes");
                     gu_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("gu", "block_scales"));
+                    gu_v.q4_8x4 = cblob->gu_q4_8x4;
                     dn_v.codes = cblob->ptr("dn", "codes");
                     dn_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("dn", "block_scales"));
+                    dn_v.q4_8x4 = cblob->dn_q4_8x4;
                 }
 
                 thread_local Q8Vec local_qx[4];

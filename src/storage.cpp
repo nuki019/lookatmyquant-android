@@ -1,4 +1,5 @@
 #include "lamq/storage.hpp"
+#include "lamq/backend.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -96,7 +97,43 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
     blob->entry = &entry;
     blob->raw = buf ? std::move(buf) : std::unique_ptr<uint8_t[]>(new uint8_t[entry.nbytes]);
     blob->raw_size = entry.nbytes;
-    ls->file.pread_exact(blob->raw.get(), entry.nbytes, entry.file_offset);
+
+    bool did_repack = false;
+    if (repack_q4_8x4_ && entry.gu_fmt == QuantFmt::Q4_0 && entry.dn_fmt == QuantFmt::Q4_0) {
+        auto it_gc = entry.part_map.find("gu.codes");
+        auto it_gs = entry.part_map.find("gu.block_scales");
+        auto it_dc = entry.part_map.find("dn.codes");
+        auto it_ds = entry.part_map.find("dn.block_scales");
+        if (it_gc != entry.part_map.end() && it_gs != entry.part_map.end() &&
+            it_dc != entry.part_map.end() && it_ds != entry.part_map.end() &&
+            it_gs->second.shape.size() == 2 && it_ds->second.shape.size() == 2) {
+            uint32_t gu_rows = static_cast<uint32_t>(it_gs->second.shape[0]);
+            uint32_t gu_cols = static_cast<uint32_t>(it_gs->second.shape[1]) * 32u;
+            uint32_t dn_rows = static_cast<uint32_t>(it_ds->second.shape[0]);
+            uint32_t dn_cols = static_cast<uint32_t>(it_ds->second.shape[1]) * 32u;
+            size_t gu_8x4_bytes = static_cast<size_t>((gu_rows + 7u) / 8u) * (gu_cols / 32u) * 144u;
+            size_t dn_8x4_bytes = static_cast<size_t>((dn_rows + 7u) / 8u) * (dn_cols / 32u) * 144u;
+            if (gu_8x4_bytes + dn_8x4_bytes <= entry.nbytes) {
+                thread_local std::vector<uint8_t> tmp_read;
+                tmp_read.resize(entry.nbytes);
+                ls->file.pread_exact(tmp_read.data(), entry.nbytes, entry.file_offset);
+                CpuNeonBackend::repack_q4_0_to_8x4(
+                    tmp_read.data() + it_gc->second.offset_in_blob,
+                    reinterpret_cast<const uint16_t*>(tmp_read.data() + it_gs->second.offset_in_blob),
+                    gu_rows, gu_cols, blob->raw.get(), false);
+                CpuNeonBackend::repack_q4_0_to_8x4(
+                    tmp_read.data() + it_dc->second.offset_in_blob,
+                    reinterpret_cast<const uint16_t*>(tmp_read.data() + it_ds->second.offset_in_blob),
+                    dn_rows, dn_cols, blob->raw.get() + gu_8x4_bytes, false);
+                blob->gu_q4_8x4 = blob->raw.get();
+                blob->dn_q4_8x4 = blob->raw.get() + gu_8x4_bytes;
+                did_repack = true;
+            }
+        }
+    }
+    if (!did_repack) {
+        ls->file.pread_exact(blob->raw.get(), entry.nbytes, entry.file_offset);
+    }
 
     {
         std::lock_guard<std::mutex> lk(mu_);

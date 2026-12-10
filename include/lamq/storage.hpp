@@ -38,6 +38,8 @@ struct ColdExpertBlob {
     const ColdExpertEntry* entry = nullptr;
     std::unique_ptr<uint8_t[]> raw;
     size_t raw_size = 0;
+    const uint8_t* gu_q4_8x4 = nullptr;
+    const uint8_t* dn_q4_8x4 = nullptr;
 
     const uint8_t* ptr(const std::string& side, const std::string& name) const {
         if (!entry) return nullptr;
@@ -68,6 +70,7 @@ public:
     uint64_t cache_misses() const { return misses_; }
     void reset_stats() { bytes_read_ = 0; hits_ = 0; misses_ = 0; }
     void set_max_bytes(size_t max_bytes) { std::lock_guard<std::mutex> lk(mu_); max_bytes_ = max_bytes; }
+    void set_repack_q4_8x4(bool enable) { repack_q4_8x4_ = enable; }
 
 private:
     struct LayerStore {
@@ -76,6 +79,7 @@ private:
     };
 
     size_t max_bytes_;
+    bool repack_q4_8x4_ = false;
     size_t current_bytes_ = 0;
     uint64_t bytes_read_ = 0;
     uint64_t hits_ = 0;
