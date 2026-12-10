@@ -96,23 +96,26 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
         jmethodID on_token_bytes = cb_cls ? env->GetMethodID(cb_cls, "onTokenBytes", "([B)V") : nullptr;
 
         auto tp0 = std::chrono::steady_clock::now();
-        for (int64_t tid : prompt_ids) {
-            if (g_stop_flag.load()) break;
-            g_model->forward_token(tid);
+        if (!g_stop_flag.load()) {
+            g_model->forward_tokens_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()));
         }
         auto tp1 = std::chrono::steady_clock::now();
         double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
         auto td0 = std::chrono::steady_clock::now();
         int generated = 0;
-        for (int step = 0; step < maxTokens; ++step) {
-            if (g_stop_flag.load()) break;
-            int64_t next_id = g_model->sample_next_token(temperature);
-            ++generated;
-            if (next_id == g_model->config().eos_token_id || next_id == g_tok->im_end_id()) {
-                break;
-            }
-            std::string piece = g_tok->decode_token(next_id);
+        int spec_accepted = 0;
+        std::vector<int64_t> all_tokens = prompt_ids;
+        std::vector<int64_t> recent_tokens;
+        recent_tokens.reserve(static_cast<size_t>(maxTokens));
+        std::vector<int64_t> draft, batch_ids;
+        std::vector<float> batch_logits;
+        lamq::RuntimeState snap;
+        const bool use_spec = g_model->supports_cpu_batch();
+        const size_t V = g_model->config().vocab_size;
+
+        auto emit_piece = [&](int64_t tid) {
+            std::string piece = g_tok->decode_token(tid);
             if (!piece.empty() && on_token_bytes) {
                 jbyteArray jarr = env->NewByteArray(static_cast<jsize>(piece.size()));
                 if (jarr) {
@@ -122,23 +125,82 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
                     env->DeleteLocalRef(jarr);
                 }
             }
-            g_model->forward_token(next_id);
+        };
+        auto is_eos = [&](int64_t id) {
+            return id == g_model->config().eos_token_id || id == g_tok->im_end_id();
+        };
+
+        int64_t next_id = g_model->sample_next_token(temperature, 0.9f, &recent_tokens, 1.12f);
+        while (generated < maxTokens && !g_stop_flag.load()) {
+            if (is_eos(next_id)) { ++generated; break; }
+            emit_piece(next_id);
+            all_tokens.push_back(next_id);
+            recent_tokens.push_back(next_id);
+            ++generated;
+            if (generated >= maxTokens || g_stop_flag.load()) break;
+
+            if (use_spec) {
+                lamq::Qwen4Model::propose_ngram_draft(all_tokens, draft, std::min(3, maxTokens - generated));
+            } else {
+                draft.clear();
+            }
+
+            if (draft.empty()) {
+                g_model->forward_token(next_id);
+                next_id = g_model->sample_next_token(temperature, 0.9f, &recent_tokens, 1.12f);
+            } else {
+                batch_ids.clear();
+                batch_ids.push_back(next_id);
+                for (int64_t d : draft) batch_ids.push_back(d);
+                const uint32_t M = static_cast<uint32_t>(batch_ids.size());
+                g_model->forward_tokens_batch(batch_ids.data(), M, &batch_logits, true, &snap);
+
+                int accepted = 0;
+                int64_t verified = -1;
+                bool hit_eos = false;
+                for (size_t k = 0; k < draft.size(); ++k) {
+                    verified = lamq::Qwen4Model::sample_from_logits(
+                        batch_logits.data() + k * V, V, temperature, 0.9f, &recent_tokens, 1.12f);
+                    if (verified == draft[k]) {
+                        ++accepted;
+                        ++spec_accepted;
+                        if (is_eos(verified)) { ++generated; hit_eos = true; break; }
+                        emit_piece(verified);
+                        all_tokens.push_back(verified);
+                        recent_tokens.push_back(verified);
+                        ++generated;
+                        if (generated >= maxTokens || g_stop_flag.load()) break;
+                    } else {
+                        break;
+                    }
+                }
+                if (hit_eos || generated >= maxTokens || g_stop_flag.load()) break;
+
+                if (accepted == static_cast<int>(draft.size())) {
+                    next_id = lamq::Qwen4Model::sample_from_logits(
+                        batch_logits.data() + (M - 1) * V, V, temperature, 0.9f, &recent_tokens, 1.12f);
+                } else {
+                    g_model->restore_state(snap);
+                    if (accepted > 0) {
+                        g_model->forward_tokens_batch(batch_ids.data() + 1, static_cast<uint32_t>(accepted));
+                    }
+                    next_id = verified;
+                }
+            }
         }
         auto td1 = std::chrono::steady_clock::now();
         double decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
 
         double prefill_tps = prompt_ids.size() / std::max(prefill_ms / 1000.0, 1e-6);
         double decode_tps  = generated / std::max(decode_ms / 1000.0, 1e-6);
-        double cold_mb = static_cast<double>(g_model->cold_store().bytes_read_total()) / (1024.0 * 1024.0);
-        double ple_mb  = static_cast<double>(g_model->ple_reader().bytes_read_total()) / (1024.0 * 1024.0);
-
         const auto& pr = g_model->profile();
         double inv_t = pr.tokens > 0 ? (1.0 / static_cast<double>(pr.tokens)) : 0.0;
         std::ostringstream ss;
         ss << std::fixed << std::setprecision(1)
-           << "Dec " << decode_tps << " tok/s | "
-           << "HC:" << (pr.hc_ms * inv_t) << " GDN:" << (pr.gdn_ms * inv_t)
-           << " QSA:" << (pr.qsa_ms * inv_t) << " MoE:" << ((pr.moe_ms - pr.io_ms) * inv_t)
+           << "Pre " << prefill_tps << " | Dec " << decode_tps << " tok/s"
+           << (spec_accepted > 0 ? (" (Spec+" + std::to_string(spec_accepted) + ")") : "")
+           << " | HC:" << (pr.hc_ms * inv_t) << " GDN:" << (pr.gdn_ms * inv_t)
+           << " MoE:" << ((pr.moe_ms - pr.io_ms) * inv_t)
            << " IO:" << (pr.io_ms * inv_t) << " Hd:" << (pr.head_ms * inv_t) << "ms";
         return env->NewStringUTF(ss.str().c_str());
     } catch (const std::exception& ex) {

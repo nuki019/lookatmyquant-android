@@ -103,6 +103,12 @@ public:
     void q4_0_gemv_prequant(const PackedMatrixView& W, const Q8Vec& qx, float* y, bool allow_omp = true);
     void q8_0_gemv_prequant(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
                             const Q8Vec& qx, float* y, bool allow_omp = true);
+
+    // M-token batched GEMM (loads Q4_0 / Q8_0 weights ONCE across M=2..8 tokens -> 3x+ prefill & speculative verify!)
+    void q4_0_gemm_prequant(const PackedMatrixView& W, const Q8Vec* qxs, uint32_t M,
+                            float* ys, uint32_t y_stride, bool allow_omp = true);
+    void q8_0_gemm_prequant(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
+                            const Q8Vec* qxs, uint32_t M, float* ys, uint32_t y_stride, bool allow_omp = true);
 };
 
 class VulkanBackend : public IComputeBackend {

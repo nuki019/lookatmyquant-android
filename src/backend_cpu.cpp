@@ -762,6 +762,204 @@ void CpuNeonBackend::q8_0_gemv_prequant(const int8_t* wq, const float* ws, uint3
 #endif
 }
 
+void CpuNeonBackend::q4_0_gemm_prequant(const PackedMatrixView& W, const Q8Vec* qxs, uint32_t M,
+                                        float* ys, uint32_t y_stride, bool allow_omp) {
+    if (M == 0) return;
+    if (M == 1) {
+        q4_0_gemv_prequant(W, qxs[0], ys, allow_omp);
+        return;
+    }
+    const uint32_t rows = W.rows;
+    const uint32_t cols = W.cols;
+    const uint32_t nb = cols / 32;
+    const size_t q_stride = static_cast<size_t>(nb) * 16;
+    const uint8_t*  qs_base = W.codes;
+    const uint16_t* sc_base = W.scales_f16;
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
+    const auto* sc_f16 = reinterpret_cast<const __fp16*>(sc_base);
+    const int64_t r4_end = static_cast<int64_t>(rows & ~3u);
+    const bool use_omp = allow_omp && (rows >= 64);
+
+    // Tile over M in chunks of up to 4 tokens so acc[0..3] stay in NEON registers (zero spills!)
+    for (uint32_t m0 = 0; m0 < M; m0 += 4) {
+        const uint32_t mc = std::min<uint32_t>(4u, M - m0);
+        const int8_t*  qptrs[4];
+        const float*   sptrs[4];
+        const int32_t* s8ptrs[4];
+        float*         yptrs[4];
+        for (uint32_t j = 0; j < mc; ++j) {
+            qptrs[j]  = qxs[m0 + j].q.data();
+            sptrs[j]  = qxs[m0 + j].s.data();
+            s8ptrs[j] = qxs[m0 + j].sum8.data();
+            yptrs[j]  = ys + static_cast<size_t>(m0 + j) * y_stride;
+        }
+
+        #pragma omp parallel for schedule(static) if(use_omp)
+        for (int64_t r = 0; r < r4_end; r += 4) {
+            const uint8_t* qr0 = qs_base + static_cast<size_t>(r) * q_stride;
+            const uint8_t* qr1 = qr0 + q_stride;
+            const uint8_t* qr2 = qr1 + q_stride;
+            const uint8_t* qr3 = qr2 + q_stride;
+            const __fp16*  sr0 = sc_f16 + static_cast<size_t>(r) * nb;
+            const __fp16*  sr1 = sr0 + nb;
+            const __fp16*  sr2 = sr1 + nb;
+            const __fp16*  sr3 = sr2 + nb;
+
+            float32x4_t acc0 = vdupq_n_f32(0.0f);
+            float32x4_t acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc2 = vdupq_n_f32(0.0f);
+            float32x4_t acc3 = vdupq_n_f32(0.0f);
+
+            for (uint32_t b = 0; b < nb; ++b) {
+                __builtin_prefetch(qr0 + (b + 8) * 16, 0, 1);
+                __builtin_prefetch(qr1 + (b + 8) * 16, 0, 1);
+                __builtin_prefetch(qr2 + (b + 8) * 16, 0, 1);
+                __builtin_prefetch(qr3 + (b + 8) * 16, 0, 1);
+
+                // Load & unpack 4 rows of Q4_0 weights ONCE for all mc tokens!
+                uint8x16_t p0 = vld1q_u8(qr0 + b * 16);
+                uint8x16_t p1 = vld1q_u8(qr1 + b * 16);
+                uint8x16_t p2 = vld1q_u8(qr2 + b * 16);
+                uint8x16_t p3 = vld1q_u8(qr3 + b * 16);
+
+                int8x16_t w0l = vreinterpretq_s8_u8(vandq_u8(p0, mask_lo));
+                int8x16_t w0h = vreinterpretq_s8_u8(vshrq_n_u8(p0, 4));
+                int8x16_t w1l = vreinterpretq_s8_u8(vandq_u8(p1, mask_lo));
+                int8x16_t w1h = vreinterpretq_s8_u8(vshrq_n_u8(p1, 4));
+                int8x16_t w2l = vreinterpretq_s8_u8(vandq_u8(p2, mask_lo));
+                int8x16_t w2h = vreinterpretq_s8_u8(vshrq_n_u8(p2, 4));
+                int8x16_t w3l = vreinterpretq_s8_u8(vandq_u8(p3, mask_lo));
+                int8x16_t w3h = vreinterpretq_s8_u8(vshrq_n_u8(p3, 4));
+
+                float16x4_t sh = {sr0[b], sr1[b], sr2[b], sr3[b]};
+                float32x4_t sw = vcvt_f32_f16(sh);
+
+                auto dot_tok = [&](uint32_t j, float32x4_t& acc) {
+                    int8x16_t x0 = vld1q_s8(qptrs[j] + b * 32);
+                    int8x16_t x1 = vld1q_s8(qptrs[j] + b * 32 + 16);
+                    int32x4_t d0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0l, x0), w0h, x1);
+                    int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w1l, x0), w1h, x1);
+                    int32x4_t d2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w2l, x0), w2h, x1);
+                    int32x4_t d3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w3l, x0), w3h, x1);
+                    int32x4_t sums = vsubq_s32(vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3)),
+                                               vdupq_n_s32(s8ptrs[j][b]));
+                    acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), vmulq_n_f32(sw, sptrs[j][b]));
+                };
+
+                dot_tok(0, acc0);
+                dot_tok(1, acc1);
+                if (mc >= 3) dot_tok(2, acc2);
+                if (mc >= 4) dot_tok(3, acc3);
+            }
+            vst1q_f32(yptrs[0] + r, acc0);
+            vst1q_f32(yptrs[1] + r, acc1);
+            if (mc >= 3) vst1q_f32(yptrs[2] + r, acc2);
+            if (mc >= 4) vst1q_f32(yptrs[3] + r, acc3);
+        }
+        for (uint32_t r = static_cast<uint32_t>(r4_end); r < rows; ++r) {
+            const uint8_t* qr = qs_base + static_cast<size_t>(r) * q_stride;
+            const __fp16*  sr = sc_f16 + static_cast<size_t>(r) * nb;
+            float acc[4] = {};
+            for (uint32_t b = 0; b < nb; ++b) {
+                uint8x16_t p = vld1q_u8(qr + b * 16);
+                int8x16_t wl = vreinterpretq_s8_u8(vandq_u8(p, mask_lo));
+                int8x16_t wh = vreinterpretq_s8_u8(vshrq_n_u8(p, 4));
+                float sw = static_cast<float>(sr[b]);
+                for (uint32_t j = 0; j < mc; ++j) {
+                    int32x4_t dot = vdotq_s32(vdotq_s32(vdupq_n_s32(0), wl, vld1q_s8(qptrs[j] + b * 32)),
+                                              wh, vld1q_s8(qptrs[j] + b * 32 + 16));
+                    acc[j] += static_cast<float>(vaddvq_s32(dot) - s8ptrs[j][b]) * (sw * sptrs[j][b]);
+                }
+            }
+            for (uint32_t j = 0; j < mc; ++j) yptrs[j][r] = acc[j];
+        }
+    }
+#else
+    for (uint32_t m = 0; m < M; ++m) {
+        q4_0_gemv_prequant(W, qxs[m], ys + static_cast<size_t>(m) * y_stride, allow_omp);
+    }
+#endif
+}
+
+void CpuNeonBackend::q8_0_gemm_prequant(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
+                                        const Q8Vec* qxs, uint32_t M, float* ys, uint32_t y_stride, bool allow_omp) {
+    if (M == 0) return;
+    if (M == 1) {
+        q8_0_gemv_prequant(wq, ws, rows, cols, qxs[0], ys, allow_omp);
+        return;
+    }
+    const uint32_t nb = cols / 32;
+    const bool use_omp = allow_omp && (rows >= 64);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    const int64_t r4_end = static_cast<int64_t>(rows & ~3u);
+    for (uint32_t m0 = 0; m0 < M; m0 += 4) {
+        const uint32_t mc = std::min<uint32_t>(4u, M - m0);
+        const int8_t* qptrs[4];
+        const float*  sptrs[4];
+        float*        yptrs[4];
+        for (uint32_t j = 0; j < mc; ++j) {
+            qptrs[j] = qxs[m0 + j].q.data();
+            sptrs[j] = qxs[m0 + j].s.data();
+            yptrs[j] = ys + static_cast<size_t>(m0 + j) * y_stride;
+        }
+        #pragma omp parallel for schedule(static) if(use_omp)
+        for (int64_t r = 0; r < r4_end; r += 4) {
+            const int8_t* wr0 = wq + static_cast<size_t>(r) * cols;
+            const int8_t* wr1 = wr0 + cols;
+            const int8_t* wr2 = wr1 + cols;
+            const int8_t* wr3 = wr2 + cols;
+            const float*  sr0 = ws + static_cast<size_t>(r) * nb;
+            const float*  sr1 = sr0 + nb;
+            const float*  sr2 = sr1 + nb;
+            const float*  sr3 = sr2 + nb;
+            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
+            for (uint32_t b = 0; b < nb; ++b) {
+                int8x16_t w0a = vld1q_s8(wr0 + b * 32), w0b = vld1q_s8(wr0 + b * 32 + 16);
+                int8x16_t w1a = vld1q_s8(wr1 + b * 32), w1b = vld1q_s8(wr1 + b * 32 + 16);
+                int8x16_t w2a = vld1q_s8(wr2 + b * 32), w2b = vld1q_s8(wr2 + b * 32 + 16);
+                int8x16_t w3a = vld1q_s8(wr3 + b * 32), w3b = vld1q_s8(wr3 + b * 32 + 16);
+                float32x4_t sw = {sr0[b], sr1[b], sr2[b], sr3[b]};
+                auto dt = [&](uint32_t j, float32x4_t& acc) {
+                    int8x16_t x0 = vld1q_s8(qptrs[j] + b * 32), x1 = vld1q_s8(qptrs[j] + b * 32 + 16);
+                    int32x4_t d0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w0a, x0), w0b, x1);
+                    int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w1a, x0), w1b, x1);
+                    int32x4_t d2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w2a, x0), w2b, x1);
+                    int32x4_t d3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w3a, x0), w3b, x1);
+                    int32x4_t sums = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                    acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), vmulq_n_f32(sw, sptrs[j][b]));
+                };
+                dt(0, acc0); dt(1, acc1);
+                if (mc >= 3) dt(2, acc2);
+                if (mc >= 4) dt(3, acc3);
+            }
+            vst1q_f32(yptrs[0] + r, acc0); vst1q_f32(yptrs[1] + r, acc1);
+            if (mc >= 3) vst1q_f32(yptrs[2] + r, acc2);
+            if (mc >= 4) vst1q_f32(yptrs[3] + r, acc3);
+        }
+        for (uint32_t r = static_cast<uint32_t>(r4_end); r < rows; ++r) {
+            for (uint32_t j = 0; j < mc; ++j) {
+                const int8_t* wr = wq + static_cast<size_t>(r) * cols;
+                const float*  sr = ws + static_cast<size_t>(r) * nb;
+                float acc = 0.0f;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    int32x4_t dot = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(wr + b * 32), vld1q_s8(qptrs[j] + b * 32)),
+                                              vld1q_s8(wr + b * 32 + 16), vld1q_s8(qptrs[j] + b * 32 + 16));
+                    acc += static_cast<float>(vaddvq_s32(dot)) * (sr[b] * sptrs[j][b]);
+                }
+                yptrs[j][r] = acc;
+            }
+        }
+    }
+#else
+    for (uint32_t m = 0; m < M; ++m) {
+        q8_0_gemv_prequant(wq, ws, rows, cols, qxs[m], ys + static_cast<size_t>(m) * y_stride, allow_omp);
+    }
+#endif
+}
+
 void CpuNeonBackend::packed_gemv(const PackedMatrixView& W, const float* x, float* y) {
     thread_local std::vector<float> xr_buf;
     const float* xr = x;

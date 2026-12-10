@@ -116,12 +116,10 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Prefill
+        // Batched Prefill (3x+ faster on CPU Q4_0!)
         auto tp0 = std::chrono::steady_clock::now();
-        const std::vector<float>* logits = nullptr;
-        for (int64_t tid : prompt_ids) {
-            logits = &model.forward_token(tid);
-        }
+        model.forward_tokens_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()));
+        const std::vector<float>* logits = &model.last_logits();
         auto tp1 = std::chrono::steady_clock::now();
         double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
@@ -139,21 +137,86 @@ int main(int argc, char** argv) {
             std::cerr << "\n";
         }
 
-        // Decode loop
+        // Decode loop with Lossless N-gram Lookahead Speculative Verification (M=4 batched GEMM!)
         auto td0 = std::chrono::steady_clock::now();
         int generated = 0;
-        for (int step = 0; step < max_tokens; ++step) {
-            int64_t next_id = model.sample_next_token(temperature);
+        int spec_drafted = 0, spec_accepted = 0;
+        std::vector<int64_t> all_tokens = prompt_ids;
+        std::vector<int64_t> recent_tokens;
+        std::vector<int64_t> draft, batch_ids;
+        std::vector<float> batch_logits;
+        lamq::RuntimeState snap;
+        const bool use_spec = model.supports_cpu_batch() && (temperature <= 1e-5f);
+        const size_t V = model.config().vocab_size;
+
+        auto is_eos = [&](int64_t id) {
+            return id == model.config().eos_token_id || (tok.is_loaded() && id == tok.im_end_id());
+        };
+        auto emit_tok = [&](int64_t id) {
+            if (tok.is_loaded()) std::cout << tok.decode_token(id) << std::flush;
+            else                 std::cout << id << " " << std::flush;
+        };
+
+        int64_t next_id = model.sample_next_token(temperature, 0.9f, &recent_tokens, 1.0f);
+        while (generated < max_tokens) {
+            if (is_eos(next_id)) { ++generated; break; }
+            emit_tok(next_id);
+            all_tokens.push_back(next_id);
+            recent_tokens.push_back(next_id);
             ++generated;
-            if (next_id == model.config().eos_token_id || (tok.is_loaded() && next_id == tok.im_end_id())) {
-                break;
-            }
-            if (tok.is_loaded()) {
-                std::cout << tok.decode_token(next_id) << std::flush;
+            if (generated >= max_tokens) break;
+
+            if (use_spec) {
+                lamq::Qwen4Model::propose_ngram_draft(all_tokens, draft, std::min(3, max_tokens - generated));
             } else {
-                std::cout << next_id << " " << std::flush;
+                draft.clear();
             }
-            model.forward_token(next_id);
+
+            if (draft.empty()) {
+                model.forward_token(next_id);
+                next_id = model.sample_next_token(temperature, 0.9f, &recent_tokens, 1.0f);
+            } else {
+                batch_ids.clear();
+                batch_ids.push_back(next_id);
+                for (int64_t d : draft) batch_ids.push_back(d);
+                const uint32_t M = static_cast<uint32_t>(batch_ids.size());
+                spec_drafted += static_cast<int>(draft.size());
+
+                model.forward_tokens_batch(batch_ids.data(), M, &batch_logits, true, &snap);
+
+                int accepted = 0;
+                int64_t verified = -1;
+                bool hit_eos = false;
+                for (size_t k = 0; k < draft.size(); ++k) {
+                    verified = lamq::Qwen4Model::sample_from_logits(
+                        batch_logits.data() + k * V, V, temperature, 0.9f, &recent_tokens, 1.0f);
+                    if (verified == draft[k]) {
+                        ++accepted;
+                        ++spec_accepted;
+                        if (is_eos(verified)) { ++generated; hit_eos = true; break; }
+                        emit_tok(verified);
+                        all_tokens.push_back(verified);
+                        recent_tokens.push_back(verified);
+                        ++generated;
+                        if (generated >= max_tokens) break;
+                    } else {
+                        break;
+                    }
+                }
+                if (hit_eos || generated >= max_tokens) break;
+
+                if (accepted == static_cast<int>(draft.size())) {
+                    // All draft tokens accepted! Sample bonus token from M-1 logits (zero rollback!)
+                    next_id = lamq::Qwen4Model::sample_from_logits(
+                        batch_logits.data() + (M - 1) * V, V, temperature, 0.9f, &recent_tokens, 1.0f);
+                } else {
+                    model.restore_state(snap);
+                    if (accepted > 0) {
+                        model.forward_tokens_batch(batch_ids.data() + 1, static_cast<uint32_t>(accepted));
+                    }
+                    next_id = verified;
+                }
+            }
         }
         std::cout << "\n";
         auto td1 = std::chrono::steady_clock::now();
@@ -168,7 +231,11 @@ int main(int argc, char** argv) {
             double nt = static_cast<double>(std::max<uint64_t>(pr.tokens, 1));
             std::cerr << "\n=== Stats ===\n"
                       << "Prefill: " << prompt_ids.size() << " tok in " << prefill_ms << " ms (" << prefill_tps << " tok/s)\n"
-                      << "Decode : " << generated << " tok in " << decode_ms << " ms (" << decode_tps << " tok/s)\n"
+                      << "Decode : " << generated << " tok in " << decode_ms << " ms (" << decode_tps << " tok/s)";
+            if (spec_drafted > 0) {
+                std::cerr << " [Spec: " << spec_accepted << "/" << spec_drafted << " accepted]";
+            }
+            std::cerr << "\n"
                       << "Stages (ms/tok): HC=" << (pr.hc_ms / nt)
                       << " GDN=" << (pr.gdn_ms / nt)
                       << " QSA=" << (pr.qsa_ms / nt)

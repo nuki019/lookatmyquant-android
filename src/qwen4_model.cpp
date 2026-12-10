@@ -1,4 +1,4 @@
-#include "lamq/qwen4_model.hpp"
+﻿#include "lamq/qwen4_model.hpp"
 #include "lamq/json.hpp"
 
 #include <algorithm>
@@ -1995,41 +1995,690 @@ const std::vector<float>& Qwen4Model::forward_token(int64_t token_id) {
     return logits_;
 }
 
-int64_t Qwen4Model::sample_next_token(float temperature, float top_p) const {
+bool Qwen4Model::supports_cpu_batch() const {
+    if (!dynamic_cast<const CpuNeonBackend*>(backend_.get())) return false;
+    auto is_pure_q4 = [](const PackedLinear& pl) {
+        const auto& v = pl.view;
+        return v.fmt == QuantFmt::Q4_0 && !v.s_in && !v.s_out && !v.lora_rank && !v.row_scale;
+    };
+    for (const auto& lw : layers_) {
+        if (!is_pure_q4(lw.attn_hc_down) || !is_pure_q4(lw.attn_hc_up) ||
+            !is_pure_q4(lw.mlp_hc_down)  || !is_pure_q4(lw.mlp_hc_up)  ||
+            !is_pure_q4(lw.shared_gate_proj) || !is_pure_q4(lw.shared_up_proj) || !is_pure_q4(lw.shared_down_proj) ||
+            lw.router_q8.empty()) return false;
+        if (lw.is_full_attn) {
+            if (!is_pure_q4(lw.qsa_q_proj) || !is_pure_q4(lw.qsa_k_proj) ||
+                !is_pure_q4(lw.qsa_v_proj) || !is_pure_q4(lw.qsa_o_proj)) return false;
+        } else {
+            if (!is_pure_q4(lw.gdn_in_qkv) || !is_pure_q4(lw.gdn_in_z) || !is_pure_q4(lw.gdn_out_proj)) return false;
+        }
+    }
+    return true;
+}
+
+void Qwen4Model::restore_state(const RuntimeState& snap) {
+    state_.pos = snap.pos;
+    state_.ple_prev_ctx = snap.ple_prev_ctx;
+    state_.ple_conv_state = snap.ple_conv_state;
+    for (size_t li = 0; li < layers_.size(); ++li) {
+        if (layers_[li].is_full_attn) {
+            if (li < snap.qsa_k_raw.size() && !snap.qsa_k_raw[li].empty()) state_.qsa_k_raw[li] = snap.qsa_k_raw[li];
+            if (li < snap.qsa_k_cmp.size() && !snap.qsa_k_cmp[li].empty()) state_.qsa_k_cmp[li] = snap.qsa_k_cmp[li];
+        } else {
+            if (li < snap.gdn_conv_state.size() && !snap.gdn_conv_state[li].empty()) state_.gdn_conv_state[li] = snap.gdn_conv_state[li];
+            if (li < snap.gdn_rec_state.size()  && !snap.gdn_rec_state[li].empty())  state_.gdn_rec_state[li]  = snap.gdn_rec_state[li];
+        }
+    }
+}
+
+void Qwen4Model::forward_tokens_batch(const int64_t* token_ids, uint32_t M,
+                                      std::vector<float>* out_logits,
+                                      bool compute_all_logits,
+                                      RuntimeState* save_after_first) {
+    if (M == 0) return;
+    if (M == 1 || !supports_cpu_batch()) {
+        if (compute_all_logits && out_logits) out_logits->resize(static_cast<size_t>(M) * cfg_.vocab_size);
+        for (uint32_t m = 0; m < M; ++m) {
+            forward_token(token_ids[m]);
+            if (compute_all_logits && out_logits) {
+                std::memcpy(out_logits->data() + static_cast<size_t>(m) * cfg_.vocab_size,
+                            logits_.data(), cfg_.vocab_size * sizeof(float));
+            }
+            if (m == 0 && save_after_first) {
+                save_after_first->pos = state_.pos;
+                save_after_first->ple_prev_ctx = state_.ple_prev_ctx;
+                save_after_first->ple_conv_state = state_.ple_conv_state;
+                save_after_first->gdn_conv_state = state_.gdn_conv_state;
+                save_after_first->gdn_rec_state  = state_.gdn_rec_state;
+                save_after_first->qsa_k_raw      = state_.qsa_k_raw;
+                save_after_first->qsa_k_cmp      = state_.qsa_k_cmp;
+            }
+        }
+        return;
+    }
+
+    auto* cpu_be = static_cast<CpuNeonBackend*>(backend_.get());
+    const uint32_t C = cfg_.hc_count;
+    const uint32_t H = cfg_.hidden_size;
+    const uint32_t CH = C * H;
+    const uint32_t I = cfg_.moe_intermediate_size;
+    const uint32_t E = cfg_.num_experts;
+    const uint32_t K = (opts_.top_k_override > 0 && opts_.top_k_override <= cfg_.num_experts_per_tok)
+                     ? opts_.top_k_override : cfg_.num_experts_per_tok;
+    const float inv_c = 1.0f / static_cast<float>(C);
+
+    if (compute_all_logits && out_logits) {
+        out_logits->resize(static_cast<size_t>(M) * cfg_.vocab_size);
+    }
+
+    // Process in tiles of up to 4 tokens (matches 4-token register-tiled Q4_0 sdot GEMM!)
+    for (uint32_t t0 = 0; t0 < M; t0 += 4) {
+        const uint32_t mc = std::min<uint32_t>(4u, M - t0);
+        const uint32_t p0 = state_.pos;
+        const bool do_snap = (t0 == 0 && save_after_first != nullptr);
+        if (do_snap) {
+            save_after_first->pos = p0 + 1;
+            save_after_first->gdn_conv_state.resize(cfg_.num_hidden_layers);
+            save_after_first->gdn_rec_state.resize(cfg_.num_hidden_layers);
+            save_after_first->qsa_k_raw.resize(cfg_.num_hidden_layers);
+            save_after_first->qsa_k_cmp.resize(cfg_.num_hidden_layers);
+        }
+
+        // 1. Embeddings -> h[mc][CH]
+        std::vector<std::vector<float>> h(mc, std::vector<float>(CH));
+        std::vector<float> emb(H);
+        for (uint32_t m = 0; m < mc; ++m) {
+            embedding_.lookup(token_ids[t0 + m], emb.data());
+            for (uint32_t c = 0; c < C; ++c) {
+                std::memcpy(h[m].data() + c * H, emb.data(), H * sizeof(float));
+            }
+        }
+
+        std::vector<float> mixed_flat(mc * H), delta_flat(mc * H);
+        float inj[4][4] = {};
+
+        auto run_hc_pre_batch = [&](const std::vector<float>& hc_norm,
+                                    const PackedLinear& down, const PackedLinear& up,
+                                    const std::vector<float>& inject_w) {
+            std::vector<float> hn_flat(mc * CH), mid_flat(mc * cfg_.hc_lowrank), up_flat(mc * CH);
+            Q8Vec q_hn[4], q_mid[4];
+            for (uint32_t m = 0; m < mc; ++m) {
+                cpu_be->rmsnorm_1plus(h[m].data(), hc_norm.data(), hn_flat.data() + m * CH, CH, cfg_.rms_norm_eps, H);
+                CpuNeonBackend::quantize_q8_0(hn_flat.data() + m * CH, CH, q_hn[m]);
+            }
+            cpu_be->q4_0_gemm_prequant(down.view, q_hn, mc, mid_flat.data(), cfg_.hc_lowrank, true);
+            for (uint32_t m = 0; m < mc; ++m) {
+                float* mp = mid_flat.data() + m * cfg_.hc_lowrank;
+                for (uint32_t i = 0; i < cfg_.hc_lowrank; ++i) mp[i] = silu_f(mp[i] * inv_c);
+                CpuNeonBackend::quantize_q8_0(mp, cfg_.hc_lowrank, q_mid[m]);
+            }
+            cpu_be->q4_0_gemm_prequant(up.view, q_mid, mc, up_flat.data(), CH, true);
+            for (uint32_t m = 0; m < mc; ++m) {
+                const float* u0 = up_flat.data() + m * CH;
+                const float* hn0 = hn_flat.data() + m * CH;
+                float* mo = mixed_flat.data() + m * H;
+                for (uint32_t d = 0; d < H; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t c = 0; c < C; ++c) acc += sigmoid_f(u0[c * H + d]) * hn0[c * H + d];
+                    mo[d] = acc * inv_c;
+                }
+                float inj_raw[4] = {};
+                cpu_be->dense_gemv_f32(inject_w.data(), C, CH, hn0, inj_raw);
+                for (uint32_t c = 0; c < C; ++c) inj[m][c] = 2.0f * sigmoid_f(inj_raw[c] * inv_c);
+            }
+        };
+
+        for (uint32_t li = 0; li < cfg_.num_hidden_layers; ++li) {
+            const auto& lw = layers_[li];
+
+            if (lw.has_ple) {
+                for (uint32_t m = 0; m < mc; ++m) {
+                    apply_ple(lw, token_ids[t0 + m], h[m]);
+                    if (m == 0 && do_snap) {
+                        save_after_first->ple_prev_ctx = state_.ple_prev_ctx;
+                        save_after_first->ple_conv_state = state_.ple_conv_state;
+                    }
+                }
+            }
+
+            // A. Attn / GDN sublayer
+            auto th0 = std::chrono::steady_clock::now();
+            run_hc_pre_batch(lw.attn_hc_norm, lw.attn_hc_down, lw.attn_hc_up, lw.attn_hc_inject);
+            auto th1 = std::chrono::steady_clock::now();
+            prof_.hc_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+
+            Q8Vec q_x[4];
+            for (uint32_t m = 0; m < mc; ++m) CpuNeonBackend::quantize_q8_0(mixed_flat.data() + m * H, H, q_x[m]);
+
+            if (!lw.is_full_attn) {
+                // Batched GDN
+                const uint32_t N_KH = cfg_.linear_num_key_heads;
+                const uint32_t N_VH = cfg_.linear_num_value_heads;
+                const uint32_t DK = cfg_.linear_key_head_dim;
+                const uint32_t DV = cfg_.linear_value_head_dim;
+                const uint32_t KEY_DIM = N_KH * DK;
+                const uint32_t VAL_DIM = N_VH * DV;
+                const uint32_t QKV_DIM = 2 * KEY_DIM + VAL_DIM;
+                const bool use_silu = (cfg_.output_gate_type == "silu");
+                const uint32_t rep = N_VH / N_KH;
+
+                std::vector<float> qkv_flat(mc * QKV_DIM), z_flat(mc * VAL_DIM), core_flat(mc * VAL_DIM);
+                cpu_be->q4_0_gemm_prequant(lw.gdn_in_qkv.view, q_x, mc, qkv_flat.data(), QKV_DIM, true);
+                cpu_be->q4_0_gemm_prequant(lw.gdn_in_z.view,   q_x, mc, z_flat.data(),   VAL_DIM, true);
+
+                auto& cstate = state_.gdn_conv_state[li];
+                auto& rec    = state_.gdn_rec_state[li];
+                std::vector<float> y_conv(QKV_DIM), q_n(KEY_DIM), k_n(KEY_DIM), a_p(N_VH), b_p(N_VH);
+                const float q_scale = 1.0f / std::sqrt(static_cast<float>(DK));
+
+                for (uint32_t m = 0; m < mc; ++m) {
+                    const float* xm = mixed_flat.data() + m * H;
+                    const float* mqkv = qkv_flat.data() + m * QKV_DIM;
+                    const float* zm   = z_flat.data() + m * VAL_DIM;
+                    float* cm         = core_flat.data() + m * VAL_DIM;
+
+                    cpu_be->dense_gemv_f32(lw.gdn_in_a.data(), N_VH, H, xm, a_p.data());
+                    cpu_be->dense_gemv_f32(lw.gdn_in_b.data(), N_VH, H, xm, b_p.data());
+
+                    const float* c0 = cstate.data();
+                    const float* c1 = cstate.data() + QKV_DIM;
+                    const float* c2 = cstate.data() + 2ULL * QKV_DIM;
+                    const float* w0 = lw.gdn_conv_w.data();
+                    const float* w1 = w0 + QKV_DIM;
+                    const float* w2 = w1 + QKV_DIM;
+                    const float* w3 = w2 + QKV_DIM;
+                    for (uint32_t i = 0; i < QKV_DIM; ++i) {
+                        y_conv[i] = c0[i] * w0[i] + c1[i] * w1[i] + c2[i] * w2[i] + mqkv[i] * w3[i];
+                    }
+                    silu_vec_inplace(y_conv.data(), QKV_DIM);
+                    std::memmove(cstate.data(), cstate.data() + QKV_DIM, 2ULL * QKV_DIM * sizeof(float));
+                    std::memcpy(cstate.data() + 2ULL * QKV_DIM, mqkv, QKV_DIM * sizeof(float));
+
+                    for (uint32_t kh = 0; kh < N_KH; ++kh) {
+                        float qs = 0.0f, ks = 0.0f;
+                        for (uint32_t d = 0; d < DK; ++d) {
+                            float qv = y_conv[kh * DK + d], kv = y_conv[KEY_DIM + kh * DK + d];
+                            qs += qv * qv; ks += kv * kv;
+                        }
+                        float qi = q_scale / std::sqrt(qs + 1e-6f);
+                        float ki = 1.0f / std::sqrt(ks + 1e-6f);
+                        for (uint32_t d = 0; d < DK; ++d) {
+                            q_n[kh * DK + d] = y_conv[kh * DK + d] * qi;
+                            k_n[kh * DK + d] = y_conv[KEY_DIM + kh * DK + d] * ki;
+                        }
+                    }
+
+                    #pragma omp parallel for schedule(static)
+                    for (int vh_i = 0; vh_i < static_cast<int>(N_VH); ++vh_i) {
+                        uint32_t kh = static_cast<uint32_t>(vh_i) / rep;
+                        const float* qh = q_n.data() + kh * DK;
+                        const float* khp = k_n.data() + kh * DK;
+                        const float* vh = y_conv.data() + 2 * KEY_DIM + static_cast<size_t>(vh_i) * DV;
+                        float beta = sigmoid_f(b_p[vh_i]);
+                        float dec  = std::exp(-std::exp(lw.gdn_A_log[vh_i]) * softplus_f(a_p[vh_i] + lw.gdn_dt_bias[vh_i]));
+                        uint16_t* S_u16 = rec.data() + static_cast<size_t>(vh_i) * DK * DV;
+                        float kv_mem[256] = {}, delta_v[256], oh[256] = {};
+#if defined(__aarch64__)
+                        auto* S = reinterpret_cast<__fp16*>(S_u16);
+                        for (uint32_t dk = 0; dk < DK; ++dk) {
+                            const __fp16* Srow = S + dk * DV;
+                            float32x4_t vk = vdupq_n_f32(khp[dk] * dec);
+                            for (uint32_t dv = 0; dv < DV; dv += 4) {
+                                float32x4_t sv = vcvt_f32_f16(vld1_f16(Srow + dv));
+                                vst1q_f32(kv_mem + dv, vfmaq_f32(vld1q_f32(kv_mem + dv), sv, vk));
+                            }
+                        }
+                        for (uint32_t dv = 0; dv < DV; ++dv) delta_v[dv] = (vh[dv] - kv_mem[dv]) * beta;
+                        float32x4_t vdec = vdupq_n_f32(dec);
+                        for (uint32_t dk = 0; dk < DK; ++dk) {
+                            __fp16* Srow = S + dk * DV;
+                            float32x4_t vk = vdupq_n_f32(khp[dk]);
+                            float32x4_t vq = vdupq_n_f32(qh[dk]);
+                            for (uint32_t dv = 0; dv < DV; dv += 4) {
+                                float32x4_t sv = vfmaq_f32(vmulq_f32(vcvt_f32_f16(vld1_f16(Srow + dv)), vdec), vld1q_f32(delta_v + dv), vk);
+                                vst1_f16(Srow + dv, vcvt_f16_f32(sv));
+                                vst1q_f32(oh + dv, vfmaq_f32(vld1q_f32(oh + dv), sv, vq));
+                            }
+                        }
+#else
+                        for (uint32_t dk = 0; dk < DK; ++dk) {
+                            for (uint32_t dv = 0; dv < DV; ++dv) kv_mem[dv] += fp16_to_f32(S_u16[dk * DV + dv]) * dec * khp[dk];
+                        }
+                        for (uint32_t dv = 0; dv < DV; ++dv) delta_v[dv] = (vh[dv] - kv_mem[dv]) * beta;
+                        for (uint32_t dk = 0; dk < DK; ++dk) {
+                            for (uint32_t dv = 0; dv < DV; ++dv) {
+                                float sv = fp16_to_f32(S_u16[dk * DV + dv]) * dec + delta_v[dv] * khp[dk];
+                                S_u16[dk * DV + dv] = f32_to_fp16(sv);
+                                oh[dv] += sv * qh[dk];
+                            }
+                        }
+#endif
+                        cpu_be->rmsnorm_gated(oh, zm + static_cast<size_t>(vh_i) * DV, lw.gdn_norm_w.data(),
+                                              cm + static_cast<size_t>(vh_i) * DV, DV, cfg_.rms_norm_eps, use_silu);
+                    }
+                    if (m == 0 && do_snap) {
+                        save_after_first->gdn_conv_state[li] = cstate;
+                        save_after_first->gdn_rec_state[li]  = rec;
+                    }
+                }
+
+                Q8Vec q_core[4];
+                for (uint32_t m = 0; m < mc; ++m) CpuNeonBackend::quantize_q8_0(core_flat.data() + m * VAL_DIM, VAL_DIM, q_core[m]);
+                cpu_be->q4_0_gemm_prequant(lw.gdn_out_proj.view, q_core, mc, delta_flat.data(), H, true);
+                auto th2 = std::chrono::steady_clock::now();
+                prof_.gdn_ms += std::chrono::duration<double, std::milli>(th2 - th1).count();
+            } else {
+                // Batched QSA projections + sequential causal attention
+                const uint32_t Hq = cfg_.num_attention_heads;
+                const uint32_t Hkv = cfg_.num_key_value_heads;
+                const uint32_t D = cfg_.head_dim;
+                const uint32_t rot_dim = static_cast<uint32_t>(D * cfg_.partial_rotary_factor);
+                const uint32_t gs = cfg_.indexer_compress_ratio;
+                const uint32_t idim = cfg_.indexer_head_dim;
+                const uint32_t ih = cfg_.indexer_n_heads;
+                const uint32_t rep = Hq / Hkv;
+                const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+                std::vector<float> q_flat(mc * Hq * 2 * D), k_flat(mc * Hkv * D), v_flat(mc * Hkv * D), ao_flat(mc * Hq * D, 0.0f);
+                cpu_be->q4_0_gemm_prequant(lw.qsa_q_proj.view, q_x, mc, q_flat.data(), Hq * 2 * D, true);
+                cpu_be->q4_0_gemm_prequant(lw.qsa_k_proj.view, q_x, mc, k_flat.data(), Hkv * D, true);
+                cpu_be->q4_0_gemm_prequant(lw.qsa_v_proj.view, q_x, mc, v_flat.data(), Hkv * D, true);
+
+                std::vector<float> q_vec(Hq * D), gate_vec(Hq * D), k_vec(Hkv * D);
+                for (uint32_t m = 0; m < mc; ++m) {
+                    const uint32_t p = p0 + m;
+                    const float* cos_p = rope_cos_.data() + static_cast<size_t>(p) * rot_dim;
+                    const float* sin_p = rope_sin_.data() + static_cast<size_t>(p) * rot_dim;
+                    const float* qr = q_flat.data() + m * Hq * 2 * D;
+                    const float* kr = k_flat.data() + m * Hkv * D;
+                    const float* vr = v_flat.data() + m * Hkv * D;
+
+                    for (uint32_t hh = 0; hh < Hq; ++hh) {
+                        const float* src = qr + hh * 2 * D;
+                        cpu_be->rmsnorm_1plus(src, lw.qsa_q_norm.data(), q_vec.data() + hh * D, D, cfg_.rms_norm_eps);
+                        apply_partial_rope_inplace(q_vec.data() + hh * D, rot_dim, cos_p, sin_p);
+                        std::memcpy(gate_vec.data() + hh * D, src + D, D * sizeof(float));
+                    }
+                    for (uint32_t hh = 0; hh < Hkv; ++hh) {
+                        cpu_be->rmsnorm_1plus(kr + hh * D, lw.qsa_k_norm.data(), k_vec.data() + hh * D, D, cfg_.rms_norm_eps);
+                        apply_partial_rope_inplace(k_vec.data() + hh * D, rot_dim, cos_p, sin_p);
+                        size_t pos_off = (static_cast<size_t>(hh) * opts_.max_context + p) * D;
+                        if (opts_.kv_q8) {
+                            size_t sc_off = (static_cast<size_t>(hh) * opts_.max_context + p) * (D / 32);
+                            quantize_q8_32(k_vec.data() + hh * D, &state_.qsa_k_q8[li][pos_off], &state_.qsa_k_sc[li][sc_off], D);
+                            quantize_q8_32(vr + hh * D, &state_.qsa_v_q8[li][pos_off], &state_.qsa_v_sc[li][sc_off], D);
+                        } else {
+                            for (uint32_t d = 0; d < D; ++d) {
+                                state_.qsa_k_bf16[li][pos_off + d] = f32_to_bf16(k_vec[hh * D + d]);
+                                state_.qsa_v_bf16[li][pos_off + d] = f32_to_bf16(vr[hh * D + d]);
+                            }
+                        }
+                    }
+
+                    // Indexer state maintenance
+                    std::vector<float> iqk((ih + 1) * idim);
+                    cpu_be->dense_gemv_f32(lw.qsa_idx_qk_w.data(), (ih + 1) * idim, H, mixed_flat.data() + m * H, iqk.data());
+                    const float* ik = iqk.data() + ih * idim;
+                    std::memcpy(&state_.qsa_k_raw[li][(p % 8) * idim], ik, idim * sizeof(float));
+                    if (((p + 1) % gs) == 0) {
+                        uint32_t g = p / gs;
+                        std::vector<float> mean_k(idim, 0.0f), cmp_k(idim);
+                        for (uint32_t j = 0; j < gs; ++j) {
+                            const float* src = &state_.qsa_k_raw[li][((4 * g + j) % 8) * idim];
+                            for (uint32_t d = 0; d < idim; ++d) mean_k[d] += src[d];
+                        }
+                        for (uint32_t d = 0; d < idim; ++d) mean_k[d] *= (1.0f / static_cast<float>(gs));
+                        cpu_be->rmsnorm_1plus(mean_k.data(), lw.qsa_idx_k_norm.data(), cmp_k.data(), idim, cfg_.rms_norm_eps);
+                        apply_partial_rope_inplace(cmp_k.data(), rot_dim,
+                            rope_cos_.data() + static_cast<size_t>(4 * g) * rot_dim,
+                            rope_sin_.data() + static_cast<size_t>(4 * g) * rot_dim);
+                        std::memcpy(&state_.qsa_k_cmp[li][g * idim], cmp_k.data(), idim * sizeof(float));
+                    }
+                    if (m == 0 && do_snap) {
+                        save_after_first->qsa_k_raw[li] = state_.qsa_k_raw[li];
+                        save_after_first->qsa_k_cmp[li] = state_.qsa_k_cmp[li];
+                    }
+
+                    const uint32_t end = p + 1;
+                    float* ao_m = ao_flat.data() + m * Hq * D;
+                    #pragma omp parallel for schedule(static)
+                    for (int hh = 0; hh < static_cast<int>(Hq); ++hh) {
+                        uint32_t kvh = static_cast<uint32_t>(hh) / rep;
+                        const float* qh = q_vec.data() + static_cast<size_t>(hh) * D;
+                        std::vector<float> scores(end);
+                        float max_s = -1e30f;
+                        for (uint32_t t = 0; t < end; ++t) {
+                            size_t pos_off = (static_cast<size_t>(kvh) * opts_.max_context + t) * D;
+                            float s = 0.0f;
+                            if (opts_.kv_q8) {
+                                size_t sc_off = (static_cast<size_t>(kvh) * opts_.max_context + t) * (D / 32);
+                                s = dot_q8_32(qh, &state_.qsa_k_q8[li][pos_off], &state_.qsa_k_sc[li][sc_off], D);
+                            } else {
+                                const uint16_t* kp = &state_.qsa_k_bf16[li][pos_off];
+                                for (uint32_t d = 0; d < D; ++d) s += qh[d] * bf16_to_f32(kp[d]);
+                            }
+                            s *= scale;
+                            scores[t] = s;
+                            if (s > max_s) max_s = s;
+                        }
+                        float sum_e = 0.0f;
+                        for (float& s : scores) { s = std::exp(s - max_s); sum_e += s; }
+                        float inv_sum = 1.0f / sum_e;
+                        float* oh = ao_m + static_cast<size_t>(hh) * D;
+                        for (uint32_t t = 0; t < end; ++t) {
+                            float w = scores[t] * inv_sum;
+                            size_t pos_off = (static_cast<size_t>(kvh) * opts_.max_context + t) * D;
+                            if (opts_.kv_q8) {
+                                size_t sc_off = (static_cast<size_t>(kvh) * opts_.max_context + t) * (D / 32);
+                                accum_q8_32(w, &state_.qsa_v_q8[li][pos_off], &state_.qsa_v_sc[li][sc_off], oh, D);
+                            } else {
+                                const uint16_t* vp = &state_.qsa_v_bf16[li][pos_off];
+                                for (uint32_t d = 0; d < D; ++d) oh[d] += w * bf16_to_f32(vp[d]);
+                            }
+                        }
+                        const float* gh = gate_vec.data() + static_cast<size_t>(hh) * D;
+                        for (uint32_t d = 0; d < D; ++d) oh[d] *= sigmoid_f(gh[d]);
+                    }
+                }
+                Q8Vec q_ao[4];
+                for (uint32_t m = 0; m < mc; ++m) CpuNeonBackend::quantize_q8_0(ao_flat.data() + m * Hq * D, Hq * D, q_ao[m]);
+                cpu_be->q4_0_gemm_prequant(lw.qsa_o_proj.view, q_ao, mc, delta_flat.data(), H, true);
+                auto th2 = std::chrono::steady_clock::now();
+                prof_.qsa_ms += std::chrono::duration<double, std::milli>(th2 - th1).count();
+            }
+
+            for (uint32_t m = 0; m < mc; ++m) {
+                const float* dm = delta_flat.data() + m * H;
+                for (uint32_t c = 0; c < C; ++c) {
+                    float w = inj[m][c];
+                    float* hc = h[m].data() + c * H;
+                    for (uint32_t d = 0; d < H; ++d) hc[d] += w * dm[d];
+                }
+            }
+
+            // B. MoE sublayer (Batched Router + Batched Shared Expert + Union-Deduplicated Routed Experts!)
+            auto th3 = std::chrono::steady_clock::now();
+            run_hc_pre_batch(lw.mlp_hc_norm, lw.mlp_hc_down, lw.mlp_hc_up, lw.mlp_hc_inject);
+            auto th4 = std::chrono::steady_clock::now();
+            prof_.hc_ms += std::chrono::duration<double, std::milli>(th4 - th3).count();
+
+            for (uint32_t m = 0; m < mc; ++m) CpuNeonBackend::quantize_q8_0(mixed_flat.data() + m * H, H, q_x[m]);
+            std::vector<float> rlogits_flat(mc * E);
+            cpu_be->q8_0_gemm_prequant(lw.router_q8.data(), lw.router_q8_sc.data(), E, H, q_x, mc, rlogits_flat.data(), E, true);
+
+            // Top-K routing per token & union deduplication across mc tokens!
+            struct ExpTask {
+                uint32_t eid;
+                uint8_t  tok_idx[4];
+                float    tok_w[4];
+                uint32_t count = 0;
+            };
+            std::vector<ExpTask> exp_tasks;
+            int16_t exp_to_task[256];
+            std::memset(exp_to_task, -1, sizeof(exp_to_task));
+
+            for (uint32_t m = 0; m < mc; ++m) {
+                float* rl = rlogits_flat.data() + m * E;
+                float max_l = *std::max_element(rl, rl + E);
+                float sum_e = 0.0f;
+                for (uint32_t e = 0; e < E; ++e) { rl[e] = std::exp(rl[e] - max_l); sum_e += rl[e]; }
+                uint32_t idx[256];
+                for (uint32_t e = 0; e < E; ++e) idx[e] = e;
+                std::partial_sort(idx, idx + K, idx + E, [&](uint32_t a, uint32_t b) { return rl[a] > rl[b]; });
+                float wsum = 0.0f, topw[16];
+                for (uint32_t k = 0; k < K; ++k) { topw[k] = rl[idx[k]] / sum_e; wsum += topw[k]; }
+                if (cfg_.norm_topk_prob && wsum > 0.0f) {
+                    for (uint32_t k = 0; k < K; ++k) topw[k] /= wsum;
+                }
+                for (uint32_t k = 0; k < K; ++k) {
+                    uint32_t e = idx[k];
+                    if (exp_to_task[e] < 0) {
+                        exp_to_task[e] = static_cast<int16_t>(exp_tasks.size());
+                        ExpTask et{}; et.eid = e;
+                        exp_tasks.push_back(et);
+                    }
+                    auto& et = exp_tasks[exp_to_task[e]];
+                    et.tok_idx[et.count] = static_cast<uint8_t>(m);
+                    et.tok_w[et.count]   = topw[k];
+                    et.count++;
+                }
+            }
+
+            // Batched shared expert across all 4 cores
+            std::vector<float> sh_g(mc * I), sh_u(mc * I), sh_out(mc * H);
+            cpu_be->q4_0_gemm_prequant(lw.shared_gate_proj.view, q_x, mc, sh_g.data(), I, true);
+            cpu_be->q4_0_gemm_prequant(lw.shared_up_proj.view,   q_x, mc, sh_u.data(), I, true);
+            Q8Vec q_sh[4];
+            for (uint32_t m = 0; m < mc; ++m) {
+                silu_mul_vec(sh_g.data() + m * I, sh_u.data() + m * I, sh_g.data() + m * I, I);
+                CpuNeonBackend::quantize_q8_0(sh_g.data() + m * I, I, q_sh[m]);
+            }
+            cpu_be->q4_0_gemm_prequant(lw.shared_down_proj.view, q_sh, mc, sh_out.data(), H, true);
+            for (uint32_t m = 0; m < mc; ++m) {
+                float sg = 0.0f;
+                const float* xm = mixed_flat.data() + m * H;
+                for (uint32_t d = 0; d < H; ++d) sg += lw.shared_gate_w[d] * xm[d];
+                sg = sigmoid_f(sg);
+                float* dm = delta_flat.data() + m * H;
+                const float* so = sh_out.data() + m * H;
+                for (uint32_t d = 0; d < H; ++d) dm[d] = sg * so[d];
+            }
+
+            // Parallel union-deduplicated routed experts (each shared expert loaded ONCE for all tokens using it!)
+            std::vector<std::vector<float>> task_outs(exp_tasks.size());
+            double max_io_ms = 0.0;
+            const Q8Vec* qx_ptr = q_x;
+            #pragma omp parallel for schedule(dynamic, 1) reduction(max:max_io_ms)
+            for (int ti = 0; ti < static_cast<int>(exp_tasks.size()); ++ti) {
+                const auto& et = exp_tasks[ti];
+                const uint32_t e = et.eid;
+                const uint32_t ntok = et.count;
+                const int32_t slot = lw.exp_gu_slot[e];
+                std::shared_ptr<const ColdExpertBlob> cblob;
+                if (slot < 0) {
+                    auto io0 = std::chrono::steady_clock::now();
+                    cblob = cold_store_->get(lw.layer_idx, static_cast<int>(e));
+                    auto io1 = std::chrono::steady_clock::now();
+                    double dt = std::chrono::duration<double, std::milli>(io1 - io0).count();
+                    if (dt > max_io_ms) max_io_ms = dt;
+                }
+
+                PackedMatrixView gu_v{}, dn_v{};
+                gu_v.fmt = QuantFmt::Q4_0; gu_v.rows = 2 * I; gu_v.cols = H;
+                dn_v.fmt = QuantFmt::Q4_0; dn_v.rows = H;     dn_v.cols = I;
+                if (slot >= 0) {
+                    const auto& gs = lw.gu_slabs.at(static_cast<uint8_t>(QuantFmt::Q4_0));
+                    const auto& ds = lw.dn_slabs.at(static_cast<uint8_t>(QuantFmt::Q4_0));
+                    int32_t dslot = lw.exp_dn_slot[e];
+                    gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
+                    gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
+                    dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
+                    dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
+                } else {
+                    gu_v.codes = cblob->ptr("gu", "codes");
+                    gu_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("gu", "block_scales"));
+                    dn_v.codes = cblob->ptr("dn", "codes");
+                    dn_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("dn", "block_scales"));
+                }
+
+                thread_local Q8Vec local_qx[4];
+                for (uint32_t j = 0; j < ntok; ++j) {
+                    const auto& src = qx_ptr[et.tok_idx[j]];
+                    local_qx[j].cols = src.cols;
+                    local_qx[j].q.assign(src.q.begin(), src.q.end());
+                    local_qx[j].s.assign(src.s.begin(), src.s.end());
+                    local_qx[j].sum8.assign(src.sum8.begin(), src.sum8.end());
+                }
+                thread_local std::vector<float> gu_buf, mid_buf;
+                gu_buf.resize(ntok * 2 * I);
+                mid_buf.resize(ntok * I);
+                cpu_be->q4_0_gemm_prequant(gu_v, local_qx, ntok, gu_buf.data(), 2 * I, false);
+
+                thread_local Q8Vec local_qmid[4];
+                for (uint32_t j = 0; j < ntok; ++j) {
+                    const float* gj = gu_buf.data() + j * 2 * I;
+                    float* mj = mid_buf.data() + j * I;
+                    silu_mul_vec(gj, gj + I, mj, I);
+                    CpuNeonBackend::quantize_q8_0(mj, I, local_qmid[j]);
+                }
+                task_outs[ti].resize(ntok * H);
+                cpu_be->q4_0_gemm_prequant(dn_v, local_qmid, ntok, task_outs[ti].data(), H, false);
+            }
+            prof_.io_ms += max_io_ms;
+
+            for (size_t ti = 0; ti < exp_tasks.size(); ++ti) {
+                const auto& et = exp_tasks[ti];
+                for (uint32_t j = 0; j < et.count; ++j) {
+                    float w = et.tok_w[j];
+                    float* dm = delta_flat.data() + static_cast<size_t>(et.tok_idx[j]) * H;
+                    const float* src = task_outs[ti].data() + static_cast<size_t>(j) * H;
+                    for (uint32_t d = 0; d < H; ++d) dm[d] += w * src[d];
+                }
+            }
+            auto th5 = std::chrono::steady_clock::now();
+            prof_.moe_ms += std::chrono::duration<double, std::milli>(th5 - th4).count();
+
+            for (uint32_t m = 0; m < mc; ++m) {
+                const float* dm = delta_flat.data() + m * H;
+                for (uint32_t c = 0; c < C; ++c) {
+                    float w = inj[m][c];
+                    float* hc = h[m].data() + c * H;
+                    for (uint32_t d = 0; d < H; ++d) hc[d] += w * dm[d];
+                }
+            }
+        }
+
+        state_.pos = p0 + mc;
+
+        // 3. Final HC mixer + Batched LM Head
+        const bool is_last_tile = (t0 + mc == M);
+        if (compute_all_logits || is_last_tile) {
+            auto thd0 = std::chrono::steady_clock::now();
+            uint32_t m_start = compute_all_logits ? 0u : (mc - 1u);
+            uint32_t m_cnt   = mc - m_start;
+            Q8Vec q_hf[4];
+            std::vector<float> h_norm(CH), mix_w(cfg_.hc_lowrank), up_out(CH), h_final(H);
+            for (uint32_t j = 0; j < m_cnt; ++j) {
+                uint32_t m = m_start + j;
+                cpu_be->rmsnorm_1plus(h[m].data(), final_hc_norm_.data(), h_norm.data(), CH, cfg_.rms_norm_eps, H);
+                cpu_be->dense_gemv_f32(final_hc_down_.data(), cfg_.hc_lowrank, CH, h_norm.data(), mix_w.data());
+                for (float& v : mix_w) v = silu_f(v * inv_c);
+                cpu_be->dense_gemv_f32(final_hc_up_.data(), CH, cfg_.hc_lowrank, mix_w.data(), up_out.data());
+                std::fill(h_final.begin(), h_final.end(), 0.0f);
+                for (uint32_t c = 0; c < C; ++c) {
+                    for (uint32_t d = 0; d < H; ++d) h_final[d] += sigmoid_f(up_out[c * H + d]) * h_norm[c * H + d];
+                }
+                for (uint32_t d = 0; d < H; ++d) h_final[d] *= inv_c;
+                CpuNeonBackend::quantize_q8_0(h_final.data(), H, q_hf[j]);
+            }
+
+            for (size_t b = 0; b < head_buckets_.size(); ++b) {
+                const auto& hb = head_buckets_[b];
+                uint32_t nr = static_cast<uint32_t>(hb.rows.size());
+                std::vector<float> b_out(m_cnt * nr);
+                if (hb.lin.view.fmt == QuantFmt::Q4_0 && !hb.lin.view.s_in && !hb.lin.view.s_out && !hb.lin.view.lora_rank && !hb.lin.view.row_scale) {
+                    cpu_be->q4_0_gemm_prequant(hb.lin.view, q_hf, m_cnt, b_out.data(), nr, true);
+                } else {
+                    for (uint32_t j = 0; j < m_cnt; ++j) {
+                        // Fallback if head is non-Q4_0
+                        compute_lm_head(h_final);
+                    }
+                }
+                for (uint32_t j = 0; j < m_cnt; ++j) {
+                    float* dst = (compute_all_logits && out_logits)
+                        ? (out_logits->data() + static_cast<size_t>(t0 + m_start + j) * cfg_.vocab_size)
+                        : logits_.data();
+                    const float* src = b_out.data() + static_cast<size_t>(j) * nr;
+                    for (uint32_t i = 0; i < nr; ++i) dst[static_cast<size_t>(hb.rows[i])] = src[i];
+                }
+            }
+            if (compute_all_logits && out_logits && is_last_tile) {
+                std::memcpy(logits_.data(),
+                            out_logits->data() + static_cast<size_t>(M - 1) * cfg_.vocab_size,
+                            cfg_.vocab_size * sizeof(float));
+            }
+            auto thd1 = std::chrono::steady_clock::now();
+            prof_.head_ms += std::chrono::duration<double, std::milli>(thd1 - thd0).count();
+        }
+        prof_.tokens += mc;
+    }
+}
+
+int64_t Qwen4Model::sample_from_logits(const float* logits, size_t vocab,
+                                       float temperature, float top_p,
+                                       const std::vector<int64_t>* recent_tokens,
+                                       float rep_penalty) {
+    thread_local std::vector<float> work;
+    const float* src = logits;
+    if (recent_tokens && !recent_tokens->empty() && rep_penalty > 1.0001f) {
+        work.assign(logits, logits + vocab);
+        size_t start = recent_tokens->size() > 64 ? (recent_tokens->size() - 64) : 0;
+        std::vector<int64_t> uniq(recent_tokens->begin() + start, recent_tokens->end());
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        for (int64_t id : uniq) {
+            if (id >= 0 && static_cast<size_t>(id) < vocab) {
+                float& v = work[static_cast<size_t>(id)];
+                v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+            }
+        }
+        src = work.data();
+    }
+
     if (temperature <= 1e-5f) {
-        auto it = std::max_element(logits_.begin(), logits_.end());
-        return static_cast<int64_t>(std::distance(logits_.begin(), it));
+        auto it = std::max_element(src, src + vocab);
+        return static_cast<int64_t>(it - src);
     }
 
-    float max_l = *std::max_element(logits_.begin(), logits_.end());
-    std::vector<std::pair<float, int64_t>> probs;
-    probs.reserve(logits_.size());
+    float max_l = *std::max_element(src, src + vocab);
+    // Fast top-K (K=64) pre-filter before top-p softmax (avoids sorting all 248,320 logits!)
+    const size_t topk = std::min<size_t>(64, vocab);
+    std::vector<std::pair<float, int64_t>> cand;
+    cand.reserve(vocab);
+    for (size_t i = 0; i < vocab; ++i) {
+        if (src[i] >= max_l - 15.0f * temperature) {
+            cand.emplace_back(src[i], static_cast<int64_t>(i));
+        }
+    }
+    if (cand.empty()) return static_cast<int64_t>(std::max_element(src, src + vocab) - src);
+    if (cand.size() > topk) {
+        std::partial_sort(cand.begin(), cand.begin() + topk, cand.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(topk);
+    } else {
+        std::sort(cand.begin(), cand.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
     float sum = 0.0f;
-    for (size_t i = 0; i < logits_.size(); ++i) {
-        float p = std::exp((logits_[i] - max_l) / temperature);
-        sum += p;
-        probs.emplace_back(p, static_cast<int64_t>(i));
+    for (auto& p : cand) {
+        p.first = std::exp((p.first - max_l) / temperature);
+        sum += p.first;
     }
-    std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
     float cum = 0.0f;
-    size_t cutoff = probs.size();
-    for (size_t i = 0; i < probs.size(); ++i) {
-        cum += probs[i].first / sum;
+    size_t cutoff = cand.size();
+    for (size_t i = 0; i < cand.size(); ++i) {
+        cum += cand[i].first / sum;
         if (cum >= top_p) { cutoff = i + 1; break; }
     }
 
     static std::mt19937 rng(42);
     float sub_sum = 0.0f;
-    for (size_t i = 0; i < cutoff; ++i) sub_sum += probs[i].first;
+    for (size_t i = 0; i < cutoff; ++i) sub_sum += cand[i].first;
     std::uniform_real_distribution<float> dist(0.0f, sub_sum);
     float r = dist(rng);
     float acc = 0.0f;
     for (size_t i = 0; i < cutoff; ++i) {
-        acc += probs[i].first;
-        if (r <= acc) return probs[i].second;
+        acc += cand[i].first;
+        if (r <= acc) return cand[i].second;
     }
-    return probs[0].second;
+    return cand[0].second;
+}
+
+int64_t Qwen4Model::sample_next_token(float temperature, float top_p,
+                                      const std::vector<int64_t>* recent_tokens,
+                                      float rep_penalty) const {
+    return sample_from_logits(logits_.data(), logits_.size(), temperature, top_p, recent_tokens, rep_penalty);
 }
 
 } // namespace lamq

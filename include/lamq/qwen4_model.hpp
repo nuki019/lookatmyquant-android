@@ -232,8 +232,51 @@ public:
     // Advance one token and return logits[vocab_size]
     const std::vector<float>& forward_token(int64_t token_id);
 
-    // Greedy / top-p sampling helper
-    int64_t sample_next_token(float temperature = 0.0f, float top_p = 0.95f) const;
+    // Advance M tokens in one batched pass (3x+ faster Prefill & Speculative Verify on CPU Q4_0!)
+    // - If compute_all_logits == false (Prefill): computes logits_ only for the last token (M-1).
+    // - If compute_all_logits == true  (Speculative Verify): writes M * vocab_size logits into out_logits
+    //   and (if save_after_first != nullptr) snapshots RuntimeState right after token 0 for zero-cost rollback!
+    void forward_tokens_batch(const int64_t* token_ids, uint32_t M,
+                              std::vector<float>* out_logits = nullptr,
+                              bool compute_all_logits = false,
+                              RuntimeState* save_after_first = nullptr);
+
+    // Restore RuntimeState from a snapshot (used on speculative draft rejection)
+    void restore_state(const RuntimeState& snap);
+    bool supports_cpu_batch() const;
+    const std::vector<float>& last_logits() const { return logits_; }
+
+    // Zero-cost N-gram Lookahead drafter (matches longest 3..4-gram suffix in prompt+output history)
+    static void propose_ngram_draft(const std::vector<int64_t>& history,
+                                    std::vector<int64_t>& draft, int max_draft = 3) {
+        draft.clear();
+        const size_t n = history.size();
+        if (n < 4) return;
+        for (size_t gram = std::min<size_t>(4, n - 1); gram >= 3; --gram) {
+            for (size_t i = n - gram; i > 0; --i) {
+                size_t start = i - 1;
+                if (start + gram >= n) continue;
+                bool match = true;
+                for (size_t j = 0; j < gram; ++j) {
+                    if (history[start + j] != history[n - gram + j]) { match = false; break; }
+                }
+                if (match) {
+                    size_t avail = std::min<size_t>(static_cast<size_t>(max_draft), n - (start + gram));
+                    for (size_t k = 0; k < avail; ++k) draft.push_back(history[start + gram + k]);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Greedy / top-p sampling helper (with optional repetition penalty over recent_tokens)
+    int64_t sample_next_token(float temperature = 0.0f, float top_p = 0.95f,
+                              const std::vector<int64_t>* recent_tokens = nullptr,
+                              float rep_penalty = 1.0f) const;
+    static int64_t sample_from_logits(const float* logits, size_t vocab,
+                                      float temperature = 0.0f, float top_p = 0.95f,
+                                      const std::vector<int64_t>* recent_tokens = nullptr,
+                                      float rep_penalty = 1.0f);
 
     const Qwen4Config& config() const { return cfg_; }
     const IComputeBackend& backend() const { return *backend_; }

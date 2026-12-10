@@ -89,7 +89,7 @@ class MainActivity : AppCompatActivity() {
         )
         spRouter.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item,
-            listOf("fast", "balanced", "stock")
+            listOf("balanced", "fast", "stock")
         )
         spBackend.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item,
@@ -195,6 +195,10 @@ class MainActivity : AppCompatActivity() {
         if (modelLoaded) {
             LamqEngine.nativeUnload()
             modelLoaded = false
+            spModelPreset.isEnabled = true
+            spRouter.isEnabled = true
+            spBackend.isEnabled = true
+            spLru.isEnabled = true
             btnLoad.text = "加载模型"
             tvStatus.text = "已卸载"
             return
@@ -211,24 +215,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val routerMode = when (spRouter.selectedItemPosition) {
-            0 -> "fast"
-            1 -> "balanced"
-            else -> "stock"
-        }
-        val backendMode = when (spBackend.selectedItemPosition) {
-            0 -> "auto"
-            1 -> "vulkan"
-            else -> "cpu"
-        }
-        val lruMb = when (spLru.selectedItemPosition) {
-            0 -> 2048
-            1 -> 3072
-            2 -> 4096
-            3 -> 1024
-            4 -> 512
-            else -> 256
-        }
+        val routerMode = spRouter.selectedItem?.toString() ?: "balanced"
+        val backendMode = spBackend.selectedItem?.toString() ?: "auto"
+        val lruStr = spLru.selectedItem?.toString() ?: "4096M"
+        val lruMb = lruStr.removeSuffix("M").toIntOrNull() ?: 4096
 
         btnLoad.isEnabled = false
         tvStatus.text = "加载中..."
@@ -243,10 +233,14 @@ class MainActivity : AppCompatActivity() {
             if (res.startsWith("OK|")) {
                 val parts = res.split("|")
                 modelLoaded = true
+                spModelPreset.isEnabled = false
+                spRouter.isEnabled = false
+                spBackend.isEnabled = false
+                spLru.isEnabled = false
                 btnLoad.text = "卸载模型"
                 tvStatus.text = "已就绪"
                 tvStats.text = "后端: ${parts.getOrElse(1) { "" }} | 加载耗时: ${parts.getOrElse(2) { "" }} | 路由: $routerMode"
-                appendChat("\n[系统] 模型加载成功（${parts.getOrElse(1) { "" }}，路由=$routerMode）。\n")
+                appendChat("\n[系统] 模型加载成功（${parts.getOrElse(1) { "" }}，路由=$routerMode）。如需切换后端/路由/缓存，请先点「卸载模型」。\n")
             } else {
                 tvStatus.text = "加载失败"
                 tvStats.text = res
@@ -314,7 +308,7 @@ class MainActivity : AppCompatActivity() {
 
             val stats = withContext(Dispatchers.IO) {
                 LamqEngine.nativeGenerate(
-                    prompt, 256, 0.0f, thinking,
+                    prompt, 256, 0.6f, thinking,
                     object : TokenCallback {
                         override fun onTokenBytes(bytes: ByteArray) {
                             val now = System.currentTimeMillis()
