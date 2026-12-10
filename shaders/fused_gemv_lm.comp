@@ -1,0 +1,179 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Adreno 825 / Vulkan 1.1 optimized LM4/LM5/LM6/LM8 GEMV:
+// - 64 threads/workgroup, 4 output rows/workgroup (x[] loaded ONCE and reused 4x)
+// - Shared-memory LUT cache (100% eliminates global SSBO LUT gathers)
+// - Zero-barrier subgroupAdd reduction on 64/128-wide Adreno wavefronts (1-barrier fallback on 32/16-wide)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer CodesBuf  { uint codes[]; };
+layout(set = 0, binding = 1) readonly buffer ScalesBuf { float scales[]; };
+layout(set = 0, binding = 2) readonly buffer LutBuf    { float lut[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint mode;
+    uint row_stride_bytes;
+} pc;
+
+shared float slut[256];
+shared float sred[4][8];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) return;
+
+    // Cooperatively cache LUT into fast on-chip shared memory
+    uint lut_n = (pc.mode == 8u) ? 256u : ((pc.mode == 6u) ? 64u : ((pc.mode == 5u) ? 32u : 16u));
+    for (uint i = lane; i < lut_n; i += 64u) {
+        slut[i] = lut[i];
+    }
+    barrier();
+
+    uint last_r = pc.rows - 1u;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, last_r);
+    uint r2 = min(row0 + 2u, last_r);
+    uint r3 = min(row0 + 3u, last_r);
+
+    uint b0 = (r0 * pc.row_stride_bytes) >> 2u;
+    uint b1 = (r1 * pc.row_stride_bytes) >> 2u;
+    uint b2 = (r2 * pc.row_stride_bytes) >> 2u;
+    uint b3 = (r3 * pc.row_stride_bytes) >> 2u;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    if (pc.mode == 6u) {
+        uint n_blocks16 = pc.cols >> 4u;
+        for (uint blk = lane; blk < n_blocks16; blk += 64u) {
+            uint c = blk << 4u;
+            float x0  = x[c],      x1  = x[c + 1u],  x2  = x[c + 2u],  x3  = x[c + 3u];
+            float x4  = x[c + 4u], x5  = x[c + 5u],  x6  = x[c + 6u],  x7  = x[c + 7u];
+            float x8  = x[c + 8u], x9  = x[c + 9u],  x10 = x[c + 10u], x11 = x[c + 11u];
+            float x12 = x[c + 12u],x13 = x[c + 13u], x14 = x[c + 14u], x15 = x[c + 15u];
+            uint off = blk * 3u;
+
+            #define LM6_ROW(B, ACC) { \
+                uint w0 = codes[(B) + off]; \
+                uint w1 = codes[(B) + off + 1u]; \
+                uint w2 = codes[(B) + off + 2u]; \
+                uint g1 = (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u); \
+                uint g2 = (w1 >> 16u) | ((w2 & 0xFFu) << 16u); \
+                uint g3 = w2 >> 8u; \
+                ACC += slut[w0 & 63u] * x0 + slut[(w0 >> 6u) & 63u] * x1 \
+                     + slut[(w0 >> 12u) & 63u] * x2 + slut[(w0 >> 18u) & 63u] * x3 \
+                     + slut[g1 & 63u] * x4 + slut[(g1 >> 6u) & 63u] * x5 \
+                     + slut[(g1 >> 12u) & 63u] * x6 + slut[(g1 >> 18u) & 63u] * x7 \
+                     + slut[g2 & 63u] * x8 + slut[(g2 >> 6u) & 63u] * x9 \
+                     + slut[(g2 >> 12u) & 63u] * x10 + slut[(g2 >> 18u) & 63u] * x11 \
+                     + slut[g3 & 63u] * x12 + slut[(g3 >> 6u) & 63u] * x13 \
+                     + slut[(g3 >> 12u) & 63u] * x14 + slut[(g3 >> 18u) & 63u] * x15; \
+            }
+            LM6_ROW(b0, acc0);
+            LM6_ROW(b1, acc1);
+            LM6_ROW(b2, acc2);
+            LM6_ROW(b3, acc3);
+            #undef LM6_ROW
+        }
+    } else if (pc.mode == 4u) {
+        uint n_words = pc.cols >> 3u;
+        for (uint w = lane; w < n_words; w += 64u) {
+            uint c = w << 3u;
+            float x0 = x[c],      x1 = x[c + 1u], x2 = x[c + 2u], x3 = x[c + 3u];
+            float x4 = x[c + 4u], x5 = x[c + 5u], x6 = x[c + 6u], x7 = x[c + 7u];
+
+            #define LM4_ROW(B, ACC) { \
+                uint v = codes[(B) + w]; \
+                ACC += slut[v & 15u] * x0 + slut[(v >> 4u) & 15u] * x1 \
+                     + slut[(v >> 8u) & 15u] * x2 + slut[(v >> 12u) & 15u] * x3 \
+                     + slut[(v >> 16u) & 15u] * x4 + slut[(v >> 20u) & 15u] * x5 \
+                     + slut[(v >> 24u) & 15u] * x6 + slut[(v >> 28u) & 15u] * x7; \
+            }
+            LM4_ROW(b0, acc0);
+            LM4_ROW(b1, acc1);
+            LM4_ROW(b2, acc2);
+            LM4_ROW(b3, acc3);
+            #undef LM4_ROW
+        }
+    } else if (pc.mode == 8u) {
+        uint n_words = pc.cols >> 2u;
+        for (uint w = lane; w < n_words; w += 64u) {
+            uint c = w << 2u;
+            float x0 = x[c], x1 = x[c + 1u], x2 = x[c + 2u], x3 = x[c + 3u];
+
+            #define LM8_ROW(B, ACC) { \
+                uint v = codes[(B) + w]; \
+                ACC += slut[v & 255u] * x0 + slut[(v >> 8u) & 255u] * x1 \
+                     + slut[(v >> 16u) & 255u] * x2 + slut[(v >> 24u) & 255u] * x3; \
+            }
+            LM8_ROW(b0, acc0);
+            LM8_ROW(b1, acc1);
+            LM8_ROW(b2, acc2);
+            LM8_ROW(b3, acc3);
+            #undef LM8_ROW
+        }
+    } else if (pc.mode == 5u) {
+        uint wpr = (5u * pc.cols) / 32u;
+        uint rb0 = r0 * wpr, rb1 = r1 * wpr, rb2 = r2 * wpr, rb3 = r3 * wpr;
+        for (uint c = lane; c < pc.cols; c += 64u) {
+            float xv = x[c];
+            uint bp = 5u * c;
+            uint wi = bp >> 5u;
+            uint sh = bp & 31u;
+            uint has_hi = (wi + 1u < wpr) ? 1u : 0u;
+
+            #define LM5_ROW(RB, ACC) { \
+                uint lo = codes[(RB) + wi]; \
+                uint hi = (has_hi != 0u) ? codes[(RB) + wi + 1u] : 0u; \
+                uint val = (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh))); \
+                ACC += slut[val & 31u] * xv; \
+            }
+            LM5_ROW(rb0, acc0);
+            LM5_ROW(rb1, acc1);
+            LM5_ROW(rb2, acc2);
+            LM5_ROW(rb3, acc3);
+            #undef LM5_ROW
+        }
+    }
+
+    // Subgroup reduction: 0 barriers when gl_NumSubgroups == 1 (Adreno wave64/128!)
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u) {
+            y[r0] = acc0 * scales[r0];
+            if (row0 + 1u < pc.rows) y[row0 + 1u] = acc1 * scales[row0 + 1u];
+            if (row0 + 2u < pc.rows) y[row0 + 2u] = acc2 * scales[row0 + 2u];
+            if (row0 + 3u < pc.rows) y[row0 + 3u] = acc3 * scales[row0 + 3u];
+        }
+    } else {
+        if (gl_SubgroupInvocationID == 0u) {
+            sred[0][gl_SubgroupID] = acc0;
+            sred[1][gl_SubgroupID] = acc1;
+            sred[2][gl_SubgroupID] = acc2;
+            sred[3][gl_SubgroupID] = acc3;
+        }
+        barrier();
+        if (lane == 0u) {
+            float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                t0 += sred[0][s];
+                t1 += sred[1][s];
+                t2 += sred[2][s];
+                t3 += sred[3][s];
+            }
+            y[r0] = t0 * scales[r0];
+            if (row0 + 1u < pc.rows) y[row0 + 1u] = t1 * scales[row0 + 1u];
+            if (row0 + 2u < pc.rows) y[row0 + 2u] = t2 * scales[row0 + 2u];
+            if (row0 + 3u < pc.rows) y[row0 + 3u] = t3 * scales[row0 + 3u];
+        }
+    }
+}

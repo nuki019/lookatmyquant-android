@@ -1,0 +1,55 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WeightBuf { uint weights[]; };
+layout(set = 0, binding = 1) readonly buffer Dummy1    { float dummy1[]; };
+layout(set = 0, binding = 2) readonly buffer Dummy2    { float dummy2[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+// dtype_flag: 0 = BF16, 1 = FP16
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint dtype_flag;
+    uint _pad;
+} pc;
+
+shared float sdata[64];
+
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint pairs = pc.cols / 2u;
+    uint row_base = row * pairs;
+    float acc = 0.0;
+
+    if (pc.dtype_flag == 0u) {
+        for (uint p = tid; p < pairs; p += 64u) {
+            uint packed = weights[row_base + p];
+            acc += bf16_to_f32(packed & 0xFFFFu) * x[2u * p];
+            acc += bf16_to_f32(packed >> 16u) * x[2u * p + 1u];
+        }
+    } else {
+        for (uint p = tid; p < pairs; p += 64u) {
+            vec2 v = unpackHalf2x16(weights[row_base + p]);
+            acc += v.x * x[2u * p] + v.y * x[2u * p + 1u];
+        }
+    }
+
+    sdata[tid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+    if (tid == 0u) {
+        y[row] = sdata[0];
+    }
+}

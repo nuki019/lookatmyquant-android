@@ -1,0 +1,140 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Adreno 825 / Vulkan 1.1 optimized RTR GEMV:
+// - 64 threads/workgroup, 4 output rows/workgroup (x[] loaded ONCE and reused 4x)
+// - Division-free period 1, 2, and 4 fast paths
+// - Zero-barrier subgroupAdd reduction on Adreno wave64/128 (1-barrier fallback on wave32/16)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer CodesBuf  { uint codes[]; };
+layout(set = 0, binding = 1) readonly buffer ScalesBuf { float scales[]; };
+layout(set = 0, binding = 2) readonly buffer LutBuf    { float lut[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint wpr;
+    uint period;
+    uint bits_per_period;
+    uint off0;
+    uint off1;
+    uint off2;
+    uint off3;
+} pc;
+
+shared float sred[4][8];
+
+uint extract_state(uint row_base, uint bp, uint wpr) {
+    uint wi = bp >> 5u;
+    uint sh = bp & 31u;
+    uint lo = (wi < wpr) ? codes[row_base + wi] : 0u;
+    uint hi = (wi + 1u < wpr) ? codes[row_base + wi + 1u] : 0u;
+    uint val = (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
+    return val & 4095u;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) return;
+
+    uint last_r = pc.rows - 1u;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, last_r);
+    uint r2 = min(row0 + 2u, last_r);
+    uint r3 = min(row0 + 3u, last_r);
+
+    uint b0 = r0 * pc.wpr;
+    uint b1 = r1 * pc.wpr;
+    uint b2 = r2 * pc.wpr;
+    uint b3 = r3 * pc.wpr;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    if (pc.period == 1u) {
+        uint bpp = pc.bits_per_period;
+        uint last_col = pc.cols - 1u;
+        for (uint c = lane; c < pc.cols; c += 64u) {
+            float xv = x[c];
+            uint bp = (last_col - c) * bpp;
+            acc0 += lut[extract_state(b0, bp, pc.wpr)] * xv;
+            acc1 += lut[extract_state(b1, bp, pc.wpr)] * xv;
+            acc2 += lut[extract_state(b2, bp, pc.wpr)] * xv;
+            acc3 += lut[extract_state(b3, bp, pc.wpr)] * xv;
+        }
+    } else if (pc.period == 2u) {
+        uint bpp = pc.bits_per_period;
+        uint num_periods = pc.cols >> 1u;
+        for (uint p = lane; p < num_periods; p += 64u) {
+            uint base_bp = (num_periods - 1u - p) * bpp;
+            uint c0 = p << 1u;
+            float x0 = x[c0];
+            float x1 = x[c0 + 1u];
+            uint bp0 = base_bp + pc.off0;
+            uint bp1 = base_bp + pc.off1;
+            acc0 += lut[extract_state(b0, bp0, pc.wpr)] * x0 + lut[extract_state(b0, bp1, pc.wpr)] * x1;
+            acc1 += lut[extract_state(b1, bp0, pc.wpr)] * x0 + lut[extract_state(b1, bp1, pc.wpr)] * x1;
+            acc2 += lut[extract_state(b2, bp0, pc.wpr)] * x0 + lut[extract_state(b2, bp1, pc.wpr)] * x1;
+            acc3 += lut[extract_state(b3, bp0, pc.wpr)] * x0 + lut[extract_state(b3, bp1, pc.wpr)] * x1;
+        }
+    } else {
+        // Period 4 (rtr2p25, rtr2p75) — division-free 4-column unroll
+        uint bpp = pc.bits_per_period;
+        uint num_periods = pc.cols >> 2u;
+        for (uint p = lane; p < num_periods; p += 64u) {
+            uint base_bp = (num_periods - 1u - p) * bpp;
+            uint c0 = p << 2u;
+            float x0 = x[c0], x1 = x[c0 + 1u], x2 = x[c0 + 2u], x3 = x[c0 + 3u];
+            uint bp0 = base_bp + pc.off0;
+            uint bp1 = base_bp + pc.off1;
+            uint bp2 = base_bp + pc.off2;
+            uint bp3 = base_bp + pc.off3;
+            acc0 += lut[extract_state(b0, bp0, pc.wpr)] * x0 + lut[extract_state(b0, bp1, pc.wpr)] * x1
+                  + lut[extract_state(b0, bp2, pc.wpr)] * x2 + lut[extract_state(b0, bp3, pc.wpr)] * x3;
+            acc1 += lut[extract_state(b1, bp0, pc.wpr)] * x0 + lut[extract_state(b1, bp1, pc.wpr)] * x1
+                  + lut[extract_state(b1, bp2, pc.wpr)] * x2 + lut[extract_state(b1, bp3, pc.wpr)] * x3;
+            acc2 += lut[extract_state(b2, bp0, pc.wpr)] * x0 + lut[extract_state(b2, bp1, pc.wpr)] * x1
+                  + lut[extract_state(b2, bp2, pc.wpr)] * x2 + lut[extract_state(b2, bp3, pc.wpr)] * x3;
+            acc3 += lut[extract_state(b3, bp0, pc.wpr)] * x0 + lut[extract_state(b3, bp1, pc.wpr)] * x1
+                  + lut[extract_state(b3, bp2, pc.wpr)] * x2 + lut[extract_state(b3, bp3, pc.wpr)] * x3;
+        }
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+
+    if (gl_NumSubgroups == 1u) {
+        if (lane == 0u) {
+            y[r0] = acc0 * scales[r0];
+            if (row0 + 1u < pc.rows) y[row0 + 1u] = acc1 * scales[row0 + 1u];
+            if (row0 + 2u < pc.rows) y[row0 + 2u] = acc2 * scales[row0 + 2u];
+            if (row0 + 3u < pc.rows) y[row0 + 3u] = acc3 * scales[row0 + 3u];
+        }
+    } else {
+        if (gl_SubgroupInvocationID == 0u) {
+            sred[0][gl_SubgroupID] = acc0;
+            sred[1][gl_SubgroupID] = acc1;
+            sred[2][gl_SubgroupID] = acc2;
+            sred[3][gl_SubgroupID] = acc3;
+        }
+        barrier();
+        if (lane == 0u) {
+            float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                t0 += sred[0][s];
+                t1 += sred[1][s];
+                t2 += sred[2][s];
+                t3 += sred[3][s];
+            }
+            y[r0] = t0 * scales[r0];
+            if (row0 + 1u < pc.rows) y[row0 + 1u] = t1 * scales[row0 + 1u];
+            if (row0 + 2u < pc.rows) y[row0 + 2u] = t2 * scales[row0 + 2u];
+            if (row0 + 3u < pc.rows) y[row0 + 3u] = t3 * scales[row0 + 3u];
+        }
+    }
+}

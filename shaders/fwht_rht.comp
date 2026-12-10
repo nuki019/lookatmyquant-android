@@ -1,0 +1,66 @@
+#version 450
+// In-place / out-of-place normalized Sylvester FWHT + optional sign multiply (n <= 4096, power of 2)
+// mode = 0: out[i] = FWHT(in[i] * signs[i])        (RHT_in)
+// mode = 1: out[i] = FWHT(in[i]) * signs[i]        (RHT_out)
+// mode = 2: out[i] = silu(in[i]) * in[i + n/2]     (SwiGLU, n = 2*I -> writes I elements)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf    { float inp[]; };
+layout(set = 0, binding = 1) readonly buffer SignsBuf { float signs[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf  { float outp[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint mode;
+    uint has_signs;
+    uint _pad;
+} pc;
+
+shared float sdata[4096];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.n;
+
+    if (pc.mode == 2u) {
+        uint half_n = n >> 1u;
+        for (uint i = tid; i < half_n; i += 256u) {
+            float g = inp[i];
+            float u = inp[i + half_n];
+            outp[i] = (g / (1.0 + exp(-g))) * u;
+        }
+        return;
+    }
+
+    // Load into shared memory
+    for (uint i = tid; i < n; i += 256u) {
+        float v = inp[i];
+        if (pc.mode == 0u && pc.has_signs != 0u) v *= signs[i];
+        sdata[i] = v;
+    }
+    barrier();
+
+    // Normalized Sylvester FWHT butterfly stages
+    for (uint h = 1u; h < n; h <<= 1u) {
+        uint step = h << 1u;
+        uint half_n = n >> 1u;
+        for (uint idx = tid; idx < half_n; idx += 256u) {
+            uint blk = idx / h;
+            uint j = idx - blk * h;
+            uint p0 = blk * step + j;
+            uint p1 = p0 + h;
+            float a = sdata[p0];
+            float b = sdata[p1];
+            sdata[p0] = a + b;
+            sdata[p1] = a - b;
+        }
+        barrier();
+    }
+
+    float inv_sqrt_n = inversesqrt(float(n));
+    for (uint i = tid; i < n; i += 256u) {
+        float v = sdata[i] * inv_sqrt_n;
+        if (pc.mode == 1u && pc.has_signs != 0u) v *= signs[i];
+        outp[i] = v;
+    }
+}

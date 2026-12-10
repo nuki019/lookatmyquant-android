@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer CodesBuf  { uint codes[]; };
+layout(set = 0, binding = 1) readonly buffer ScalesBuf { uint block_scales[]; };
+layout(set = 0, binding = 2) readonly buffer LutBuf    { float e4m3_lut[]; }; // 256-entry E4M3 table
+layout(set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    float outer;
+    uint _pad;
+} pc;
+
+const float E2M1[16] = float[16](
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+shared float se4m3[256];
+shared float sred[8];
+
+uint read_scale_byte(uint byte_idx) {
+    uint w = block_scales[byte_idx >> 2u];
+    return (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Cache 256-entry E4M3 table in shared memory
+    for (uint i = tid; i < 256u; i += 64u) {
+        se4m3[i] = e4m3_lut[i];
+    }
+    barrier();
+
+    uint n_blocks = pc.cols >> 4u;
+    uint code_word_base = (row * (pc.cols >> 1u)) >> 2u;
+    uint scale_row_base = row * n_blocks;
+    float acc = 0.0;
+
+    for (uint blk = tid; blk < n_blocks; blk += 64u) {
+        uint sb = read_scale_byte(scale_row_base + blk);
+        float bs = se4m3[sb] * pc.outer;
+        uint wb = code_word_base + (blk << 1u);
+        uint w0 = codes[wb];
+        uint w1 = codes[wb + 1u];
+        uint xb = blk << 4u;
+        float bsum = E2M1[w0 & 15u] * x[xb]
+                   + E2M1[(w0 >> 4u) & 15u] * x[xb + 1u]
+                   + E2M1[(w0 >> 8u) & 15u] * x[xb + 2u]
+                   + E2M1[(w0 >> 12u) & 15u] * x[xb + 3u]
+                   + E2M1[(w0 >> 16u) & 15u] * x[xb + 4u]
+                   + E2M1[(w0 >> 20u) & 15u] * x[xb + 5u]
+                   + E2M1[(w0 >> 24u) & 15u] * x[xb + 6u]
+                   + E2M1[(w0 >> 28u) & 15u] * x[xb + 7u]
+                   + E2M1[w1 & 15u] * x[xb + 8u]
+                   + E2M1[(w1 >> 4u) & 15u] * x[xb + 9u]
+                   + E2M1[(w1 >> 8u) & 15u] * x[xb + 10u]
+                   + E2M1[(w1 >> 12u) & 15u] * x[xb + 11u]
+                   + E2M1[(w1 >> 16u) & 15u] * x[xb + 12u]
+                   + E2M1[(w1 >> 20u) & 15u] * x[xb + 13u]
+                   + E2M1[(w1 >> 24u) & 15u] * x[xb + 14u]
+                   + E2M1[(w1 >> 28u) & 15u] * x[xb + 15u];
+        acc += bsum * bs;
+    }
+
+    acc = subgroupAdd(acc);
+    if (gl_NumSubgroups == 1u) {
+        if (tid == 0u) y[row] = acc;
+    } else {
+        if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+            y[row] = tot;
+        }
+    }
+}
