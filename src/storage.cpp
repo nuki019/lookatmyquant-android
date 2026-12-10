@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -13,6 +14,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,6 +25,78 @@ namespace lamq {
 // ==================== ColdExpertLRUStore ====================
 
 ColdExpertLRUStore::ColdExpertLRUStore(size_t max_bytes) : max_bytes_(max_bytes) {}
+
+ColdExpertLRUStore::~ColdExpertLRUStore() {
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        pf_stop_ = true;
+    }
+    pf_cv_.notify_all();
+    if (pf_thread_.joinable()) pf_thread_.join();
+}
+
+bool ColdExpertLRUStore::is_cached(int layer_idx, int expert_id) const {
+    const Key key = make_key(layer_idx, expert_id);
+    std::lock_guard<std::mutex> lk(mu_);
+    return cache_.find(key) != cache_.end();
+}
+
+void ColdExpertLRUStore::start_prefetch_worker() {
+    if (pf_thread_.joinable()) return;
+    pf_thread_ = std::thread([this]() { prefetch_loop(); });
+}
+
+void ColdExpertLRUStore::prefetch_async(int layer_idx, const int* expert_ids, size_t count) {
+    if (max_bytes_ < 1024ULL * 1024 * 1024 || count == 0) return;
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        if (!pf_thread_.joinable()) start_prefetch_worker();
+        // Keep queue fresh: replace stale prefetches from previous layers if queue backs up
+        if (pf_queue_.size() > 16) pf_queue_.clear();
+        for (size_t i = 0; i < count; ++i) {
+            pf_queue_.emplace_back(layer_idx, expert_ids[i]);
+        }
+    }
+    pf_cv_.notify_one();
+}
+
+void ColdExpertLRUStore::prefetch_loop() {
+#if defined(__ANDROID__)
+    // Pin background I/O + repack prefetcher to efficiency cores (lowest-freq 4 cores)
+    // so it NEVER contends with the 4 Cortex-X compute cores!
+    long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpus > 4 && ncpus <= 64) {
+        std::vector<std::pair<long, int>> freqs;
+        for (int c = 0; c < static_cast<int>(ncpus); ++c) {
+            std::ifstream ifs("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+            long f = 0;
+            if (ifs >> f) freqs.emplace_back(f, c);
+        }
+        if (freqs.size() >= 4) {
+            std::sort(freqs.begin(), freqs.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            for (int i = 0; i < 4; ++i) CPU_SET(freqs[static_cast<size_t>(i)].second, &mask);
+            ::sched_setaffinity(0, sizeof(mask), &mask);
+        }
+    }
+#endif
+    while (true) {
+        std::pair<int, int> job;
+        {
+            std::unique_lock<std::mutex> lk(pf_mu_);
+            pf_cv_.wait(lk, [this]() { return pf_stop_ || !pf_queue_.empty(); });
+            if (pf_stop_) return;
+            job = pf_queue_.front();
+            pf_queue_.pop_front();
+        }
+        if (!is_cached(job.first, job.second) && has_cold_expert(job.first, job.second)) {
+            (void)get(job.first, job.second);
+        }
+    }
+}
 
 void ColdExpertLRUStore::register_layer(
     int layer_idx, const std::string& cold_bin_path, const JsonValue& cold_index_json)

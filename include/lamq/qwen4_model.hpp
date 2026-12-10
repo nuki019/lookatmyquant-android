@@ -120,6 +120,7 @@ struct ExpertSlab {
     size_t sin_bits_stride = 0;
     size_t sout_bits_stride = 0;
     std::vector<uint8_t> q4_8x4_owned;
+    const uint8_t* q4_8x4_ptr = nullptr;
     size_t q4_8x4_expert_stride = 0;
 };
 
@@ -229,6 +230,13 @@ struct TokenProfile {
 
 class Qwen4Model {
 public:
+    Qwen4Model() = default;
+    ~Qwen4Model();
+    Qwen4Model(const Qwen4Model&) = delete;
+    Qwen4Model& operator=(const Qwen4Model&) = delete;
+
+    static void pin_omp_threads_to_big_cores();
+
     bool load(const std::string& model_dir, const LoadOptions& opts);
     void reset_state();
 
@@ -323,6 +331,19 @@ private:
         PackedLinear lin;
     };
     std::vector<HeadBucket> head_buckets_;
+
+    // Offline zero-copy mmap cache for Q4_0_8x4 hot weights (0 MB anonymous heap!)
+    const uint8_t* hot_8x4_mmap_ = nullptr;
+    size_t hot_8x4_mmap_size_ = 0;
+    size_t hot_8x4_cursor_ = 0;
+    uint32_t hot_8x4_entries_ = 0;
+    FILE* hot_8x4_build_fp_ = nullptr;
+    struct Hot8x4Binding {
+        const uint8_t** target_ptr = nullptr;
+        size_t offset = 0;
+    };
+    std::vector<Hot8x4Binding> hot_8x4_bindings_;
+    void close_hot_8x4_mmap();
 
     // Precomputed RoPE tables [max_ctx, rot_dim]
     std::vector<float> rope_cos_;

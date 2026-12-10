@@ -4,11 +4,14 @@
 #include "lamq/json.hpp"
 #include "lamq/safetensors.hpp"
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -58,9 +61,12 @@ struct ColdExpertBlob {
 class ColdExpertLRUStore {
 public:
     explicit ColdExpertLRUStore(size_t max_bytes = 256ULL * 1024 * 1024);
+    ~ColdExpertLRUStore();
 
     void register_layer(int layer_idx, const std::string& cold_bin_path, const JsonValue& cold_index_json);
     bool has_cold_expert(int layer_idx, int expert_id) const;
+    bool is_cached(int layer_idx, int expert_id) const;
+    void prefetch_async(int layer_idx, const int* expert_ids, size_t count);
 
     // Thread-safe lookup; streams via pread on cache miss and evicts LRU entries above max_bytes
     std::shared_ptr<const ColdExpertBlob> get(int layer_idx, int expert_id);
@@ -96,6 +102,15 @@ private:
     std::unordered_map<Key, CacheItem> cache_;
     std::unordered_map<size_t, std::vector<std::unique_ptr<uint8_t[]>>> free_bufs_;
     mutable std::mutex mu_;
+
+    // Lightweight background prefetcher pinned to efficiency cores (zero contention with big X-cores!)
+    std::mutex pf_mu_;
+    std::condition_variable pf_cv_;
+    std::deque<std::pair<int, int>> pf_queue_;
+    bool pf_stop_ = false;
+    std::thread pf_thread_;
+    void start_prefetch_worker();
+    void prefetch_loop();
 
     static Key make_key(int layer, int expert) {
         return (static_cast<uint64_t>(layer) << 16) | static_cast<uint64_t>(expert);

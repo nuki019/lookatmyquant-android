@@ -26,12 +26,28 @@
 #include <unistd.h>
 #endif
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace lamq {
 
 namespace {
+constexpr uint64_t kHot8x4Magic = 0x3478385F34514D4CULL; // "LMQ4_8x4"
+constexpr uint32_t kHot8x4Version = 1;
+struct Hot8x4Header {
+    uint64_t magic = 0;
+    uint32_t version = 0;
+    uint32_t num_entries = 0;
+    uint64_t total_bytes = 0;
+    uint64_t reserved[5] = {};
+};
+static_assert(sizeof(Hot8x4Header) == 64, "Hot8x4Header must be 64 bytes");
+
+inline size_t align64(size_t n) { return (n + 63u) & ~size_t(63u); }
+
 inline void release_mmap_pages(const void* ptr, size_t nbytes) {
 #if !defined(_WIN32)
     if (!ptr || nbytes < 8192) return;
@@ -282,13 +298,40 @@ void Qwen4Model::load_packed_linear(
         if (dynamic_cast<CpuNeonBackend*>(backend_.get()) != nullptr && (out.view.cols & 31u) == 0) {
             size_t r8 = (out.view.rows + 7u) / 8u;
             size_t nb = out.view.cols / 32u;
-            out.q4_8x4_owned.resize(r8 * nb * 144u);
-            CpuNeonBackend::repack_q4_0_to_8x4(out.view.codes, out.view.scales_f16,
-                                               out.view.rows, out.view.cols,
-                                               out.q4_8x4_owned.data(), true);
-            out.view.q4_8x4 = out.q4_8x4_owned.data();
-            release_mmap_pages(out.view.codes, out.view.codes_bytes);
-            release_mmap_pages(out.view.scales_f16, static_cast<size_t>(st.meta(prefix + "block_scales").nbytes));
+            size_t need = r8 * nb * 144u;
+            size_t aligned = align64(need);
+            if (hot_8x4_mmap_ && hot_8x4_cursor_ + aligned <= hot_8x4_mmap_size_) {
+                out.view.q4_8x4 = hot_8x4_mmap_ + hot_8x4_cursor_;
+                hot_8x4_cursor_ += aligned;
+                ++hot_8x4_entries_;
+            } else if (hot_8x4_build_fp_) {
+                thread_local std::vector<uint8_t> tmp_buf;
+                tmp_buf.assign(aligned, 0);
+                CpuNeonBackend::repack_q4_0_to_8x4(out.view.codes, out.view.scales_f16,
+                                                   out.view.rows, out.view.cols,
+                                                   tmp_buf.data(), true);
+                size_t off = hot_8x4_cursor_;
+                if (std::fwrite(tmp_buf.data(), 1, aligned, hot_8x4_build_fp_) == aligned) {
+                    hot_8x4_bindings_.push_back(Hot8x4Binding{&out.view.q4_8x4, off});
+                    hot_8x4_cursor_ += aligned;
+                    ++hot_8x4_entries_;
+                } else {
+                    std::fclose(hot_8x4_build_fp_);
+                    hot_8x4_build_fp_ = nullptr;
+                    out.q4_8x4_owned = tmp_buf;
+                    out.view.q4_8x4 = out.q4_8x4_owned.data();
+                }
+                release_mmap_pages(out.view.codes, out.view.codes_bytes);
+                release_mmap_pages(out.view.scales_f16, static_cast<size_t>(st.meta(prefix + "block_scales").nbytes));
+            } else {
+                out.q4_8x4_owned.resize(need);
+                CpuNeonBackend::repack_q4_0_to_8x4(out.view.codes, out.view.scales_f16,
+                                                   out.view.rows, out.view.cols,
+                                                   out.q4_8x4_owned.data(), true);
+                out.view.q4_8x4 = out.q4_8x4_owned.data();
+                release_mmap_pages(out.view.codes, out.view.codes_bytes);
+                release_mmap_pages(out.view.scales_f16, static_cast<size_t>(st.meta(prefix + "block_scales").nbytes));
+            }
         }
     } else if (out.view.fmt == QuantFmt::NVFP4R) {
         out.view.codes = st.data_ptr(prefix + "codes");
@@ -347,17 +390,38 @@ void Qwen4Model::load_packed_linear(
     }
 }
 
-bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
+Qwen4Model::~Qwen4Model() {
+    close_hot_8x4_mmap();
+}
+
+void Qwen4Model::close_hot_8x4_mmap() {
+    if (hot_8x4_build_fp_) {
+        std::fclose(hot_8x4_build_fp_);
+        hot_8x4_build_fp_ = nullptr;
+    }
+#if !defined(_WIN32)
+    if (hot_8x4_mmap_) {
+        ::munmap(const_cast<uint8_t*>(hot_8x4_mmap_), hot_8x4_mmap_size_);
+        hot_8x4_mmap_ = nullptr;
+        hot_8x4_mmap_size_ = 0;
+    }
+#endif
+    hot_8x4_cursor_ = 0;
+    hot_8x4_entries_ = 0;
+    hot_8x4_bindings_.clear();
+}
+
+void Qwen4Model::pin_omp_threads_to_big_cores() {
 #if defined(__ANDROID__)
-    // Cap OpenMP threads to 4 performance cores on mobile SoCs unless user overrides OMP_NUM_THREADS
     ::setenv("KMP_BLOCKTIME", "0", 0);
 #if defined(_OPENMP)
     if (!std::getenv("OMP_NUM_THREADS") && omp_get_max_threads() > 4) {
         omp_set_num_threads(4);
     }
 #endif
-    // Auto-pin process to the top 4 highest-frequency performance cores (Cortex-X925/X4/A720)
-    {
+    static cpu_set_t s_big_mask;
+    static bool s_mask_ready = false;
+    if (!s_mask_ready) {
         long ncpus = sysconf(_SC_NPROCESSORS_CONF);
         if (ncpus > 4 && ncpus <= 64) {
             std::vector<std::pair<long, int>> freqs;
@@ -371,17 +435,74 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                 std::sort(freqs.begin(), freqs.end(), [](const auto& a, const auto& b) {
                     return a.first > b.first;
                 });
-                cpu_set_t mask;
-                CPU_ZERO(&mask);
-                for (int i = 0; i < 4; ++i) CPU_SET(freqs[static_cast<size_t>(i)].second, &mask);
-                ::sched_setaffinity(0, sizeof(mask), &mask);
+                CPU_ZERO(&s_big_mask);
+                for (int i = 0; i < 4; ++i) CPU_SET(freqs[static_cast<size_t>(i)].second, &s_big_mask);
+                s_mask_ready = true;
+            }
+        }
+    }
+    if (s_mask_ready) {
+        ::sched_setaffinity(0, sizeof(s_big_mask), &s_big_mask);
+        #pragma omp parallel
+        {
+            ::sched_setaffinity(0, sizeof(s_big_mask), &s_big_mask);
+        }
+    }
+#endif
+}
+
+bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
+    close_hot_8x4_mmap();
+    pin_omp_threads_to_big_cores();
+    opts_ = opts;
+    cfg_ = Qwen4Config::load_from_dir(model_dir);
+    backend_ = create_backend(opts.backend_mode, opts.shader_dir);
+
+    // Offline zero-copy mmap cache for Q4_0_8x4 hot weights (eliminates 3.6 GB anon heap + 5s repack!)
+    const std::string hot_cache_path = model_dir + "/hot_q4_8x4.v1.bin";
+    const std::string hot_cache_tmp  = model_dir + "/hot_q4_8x4.v1.bin.tmp";
+    bool using_hot_disk_cache = false;
+#if !defined(_WIN32)
+    if (dynamic_cast<CpuNeonBackend*>(backend_.get()) != nullptr) {
+        int fd = ::open(hot_cache_path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(Hot8x4Header))) {
+                void* mp = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                if (mp != MAP_FAILED) {
+                    const auto* hdr = reinterpret_cast<const Hot8x4Header*>(mp);
+                    if (hdr->magic == kHot8x4Magic && hdr->version == kHot8x4Version &&
+                        hdr->total_bytes == static_cast<uint64_t>(st.st_size)) {
+                        hot_8x4_mmap_ = static_cast<const uint8_t*>(mp);
+                        hot_8x4_mmap_size_ = static_cast<size_t>(st.st_size);
+                        hot_8x4_cursor_ = sizeof(Hot8x4Header);
+                        hot_8x4_entries_ = 0;
+                        using_hot_disk_cache = true;
+                        ::madvise(mp, hot_8x4_mmap_size_, MADV_NORMAL);
+                    } else {
+                        ::munmap(mp, static_cast<size_t>(st.st_size));
+                    }
+                }
+            }
+            ::close(fd);
+        }
+        if (!using_hot_disk_cache) {
+            hot_8x4_build_fp_ = std::fopen(hot_cache_tmp.c_str(), "wb");
+            if (hot_8x4_build_fp_) {
+                Hot8x4Header empty_hdr{};
+                if (std::fwrite(&empty_hdr, 1, sizeof(empty_hdr), hot_8x4_build_fp_) == sizeof(empty_hdr)) {
+                    hot_8x4_cursor_ = sizeof(Hot8x4Header);
+                    hot_8x4_entries_ = 0;
+                    hot_8x4_bindings_.clear();
+                    using_hot_disk_cache = true;
+                } else {
+                    std::fclose(hot_8x4_build_fp_);
+                    hot_8x4_build_fp_ = nullptr;
+                }
             }
         }
     }
 #endif
-    opts_ = opts;
-    cfg_ = Qwen4Config::load_from_dir(model_dir);
-    backend_ = create_backend(opts.backend_mode, opts.shader_dir);
 
     // 1. Load global LUTs
     SafetensorsFile luts_st;
@@ -427,8 +548,10 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
             if (key == "MemAvailable:") {
                 if (mfs >> kb) {
                     size_t avail_mb = kb / 1024;
-                    // Reserve ~4.2 GB for hot Q4_0_8x4 weights (~3.6 GB) + KV/activations + Android headroom
-                    size_t safe_lru_mb = (avail_mb > 4712) ? (avail_mb - 4200) : 512;
+                    // Physical RAM must keep BOTH hot_q4_8x4 (~3.4 GB mmap page cache) AND cold LRU resident
+                    // without evicting hot pages or triggering ZRAM swap -> always reserve 4.5 GB!
+                    size_t reserve_mb = 4500;
+                    size_t safe_lru_mb = (avail_mb > reserve_mb + 512) ? (avail_mb - reserve_mb) : 512;
                     if (effective_lru_mb > safe_lru_mb) {
                         effective_lru_mb = safe_lru_mb;
                     }
@@ -589,6 +712,8 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                 slab.codes_row_stride = format_row_stride_bytes(fmt, cols);
                 slab.codes_expert_stride = slab.codes_row_stride * rows;
 
+                bool bind_slab_from_build = false;
+                size_t slab_build_off = 0;
                 if (fmt == QuantFmt::Q4_0) {
                     slab.scales_f16 = reinterpret_cast<const uint16_t*>(lw.packed_st.data_ptr(pfx + "block_scales"));
                     slab.scales_expert_stride = static_cast<size_t>(rows) * (cols / 32);
@@ -597,18 +722,53 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                         size_t scales_total = static_cast<size_t>(lw.packed_st.meta(pfx + "block_scales").nbytes);
                         size_t num_exp = codes_total / slab.codes_expert_stride;
                         slab.q4_8x4_expert_stride = static_cast<size_t>((rows + 7u) / 8u) * (cols / 32u) * 144u;
-                        slab.q4_8x4_owned.resize(num_exp * slab.q4_8x4_expert_stride);
-                        #pragma omp parallel for schedule(static) if(num_exp >= 4)
-                        for (int64_t ei = 0; ei < static_cast<int64_t>(num_exp); ++ei) {
-                            CpuNeonBackend::repack_q4_0_to_8x4(
-                                slab.codes + static_cast<size_t>(ei) * slab.codes_expert_stride,
-                                slab.scales_f16 + static_cast<size_t>(ei) * slab.scales_expert_stride,
-                                rows, cols,
-                                slab.q4_8x4_owned.data() + static_cast<size_t>(ei) * slab.q4_8x4_expert_stride,
-                                false);
+                        size_t need = num_exp * slab.q4_8x4_expert_stride;
+                        size_t aligned = align64(need);
+                        if (hot_8x4_mmap_ && hot_8x4_cursor_ + aligned <= hot_8x4_mmap_size_) {
+                            slab.q4_8x4_ptr = hot_8x4_mmap_ + hot_8x4_cursor_;
+                            hot_8x4_cursor_ += aligned;
+                            ++hot_8x4_entries_;
+                        } else if (hot_8x4_build_fp_) {
+                            thread_local std::vector<uint8_t> tmp_slab;
+                            tmp_slab.assign(aligned, 0);
+                            uint8_t* dst_slab = tmp_slab.data();
+                            #pragma omp parallel for schedule(static) if(num_exp >= 4)
+                            for (int64_t ei = 0; ei < static_cast<int64_t>(num_exp); ++ei) {
+                                CpuNeonBackend::repack_q4_0_to_8x4(
+                                    slab.codes + static_cast<size_t>(ei) * slab.codes_expert_stride,
+                                    slab.scales_f16 + static_cast<size_t>(ei) * slab.scales_expert_stride,
+                                    rows, cols,
+                                    dst_slab + static_cast<size_t>(ei) * slab.q4_8x4_expert_stride,
+                                    false);
+                            }
+                            slab_build_off = hot_8x4_cursor_;
+                            if (std::fwrite(tmp_slab.data(), 1, aligned, hot_8x4_build_fp_) == aligned) {
+                                bind_slab_from_build = true;
+                                hot_8x4_cursor_ += aligned;
+                                ++hot_8x4_entries_;
+                            } else {
+                                std::fclose(hot_8x4_build_fp_);
+                                hot_8x4_build_fp_ = nullptr;
+                                slab.q4_8x4_owned = tmp_slab;
+                                slab.q4_8x4_ptr = slab.q4_8x4_owned.data();
+                            }
+                            release_mmap_pages(slab.codes, codes_total);
+                            release_mmap_pages(slab.scales_f16, scales_total);
+                        } else {
+                            slab.q4_8x4_owned.resize(need);
+                            #pragma omp parallel for schedule(static) if(num_exp >= 4)
+                            for (int64_t ei = 0; ei < static_cast<int64_t>(num_exp); ++ei) {
+                                CpuNeonBackend::repack_q4_0_to_8x4(
+                                    slab.codes + static_cast<size_t>(ei) * slab.codes_expert_stride,
+                                    slab.scales_f16 + static_cast<size_t>(ei) * slab.scales_expert_stride,
+                                    rows, cols,
+                                    slab.q4_8x4_owned.data() + static_cast<size_t>(ei) * slab.q4_8x4_expert_stride,
+                                    false);
+                            }
+                            slab.q4_8x4_ptr = slab.q4_8x4_owned.data();
+                            release_mmap_pages(slab.codes, codes_total);
+                            release_mmap_pages(slab.scales_f16, scales_total);
                         }
-                        release_mmap_pages(slab.codes, codes_total);
-                        release_mmap_pages(slab.scales_f16, scales_total);
                     }
                 } else if (fmt == QuantFmt::NVFP4R) {
                     slab.block_scales = lw.packed_st.data_ptr(pfx + "block_scales");
@@ -634,7 +794,12 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
                         slab.sout_bits_stride = (rows + 7) / 8;
                     }
                 }
-                slabs.emplace(fid, std::move(slab));
+                auto [ins_it, _ok] = slabs.emplace(fid, std::move(slab));
+                if (bind_slab_from_build) {
+                    hot_8x4_bindings_.push_back(Hot8x4Binding{&ins_it->second.q4_8x4_ptr, slab_build_off});
+                } else if (!ins_it->second.q4_8x4_owned.empty()) {
+                    ins_it->second.q4_8x4_ptr = ins_it->second.q4_8x4_owned.data();
+                }
             };
 
             if (fmts_json.is_object()) {
@@ -677,6 +842,37 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
         head_buckets_[kb].rows = head_st_.read_i32(pfx + "rows");
         load_packed_linear(head_st_, pfx, hbuckets[kb], -1, "", head_buckets_[kb].lin);
     }
+
+    // Finalize offline hot_q4_8x4.v1.bin if we built it on this first run, then mmap & bind all pointers!
+#if !defined(_WIN32)
+    if (hot_8x4_build_fp_) {
+        Hot8x4Header hdr{};
+        hdr.magic = kHot8x4Magic;
+        hdr.version = kHot8x4Version;
+        hdr.num_entries = hot_8x4_entries_;
+        hdr.total_bytes = static_cast<uint64_t>(hot_8x4_cursor_);
+        std::fseek(hot_8x4_build_fp_, 0, SEEK_SET);
+        std::fwrite(&hdr, 1, sizeof(hdr), hot_8x4_build_fp_);
+        std::fflush(hot_8x4_build_fp_);
+        std::fclose(hot_8x4_build_fp_);
+        hot_8x4_build_fp_ = nullptr;
+        if (std::rename(hot_cache_tmp.c_str(), hot_cache_path.c_str()) == 0) {
+            int fd = ::open(hot_cache_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                void* mp = ::mmap(nullptr, hot_8x4_cursor_, PROT_READ, MAP_PRIVATE, fd, 0);
+                ::close(fd);
+                if (mp != MAP_FAILED) {
+                    hot_8x4_mmap_ = static_cast<const uint8_t*>(mp);
+                    hot_8x4_mmap_size_ = hot_8x4_cursor_;
+                    for (const auto& b : hot_8x4_bindings_) {
+                        *b.target_ptr = hot_8x4_mmap_ + b.offset;
+                    }
+                    hot_8x4_bindings_.clear();
+                }
+            }
+        }
+    }
+#endif
 
     // 8. Precompute Partial RoPE tables
     uint32_t rot_dim = static_cast<uint32_t>(cfg_.head_dim * cfg_.partial_rotary_factor);
@@ -1340,9 +1536,33 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
     // 3. Fast Path for CPU Backend: Pre-quantized Q8_0 + Balanced 4-Core Expert-Parallel MoE!
     if (auto* cpu_be = cpu_be_top) {
         out.assign(H, 0.0f);
-        std::vector<std::vector<float>> dn_outs(K, std::vector<float>(H));
+        thread_local std::vector<float> dn_outs_flat;
+        dn_outs_flat.resize(static_cast<size_t>(K) * H);
+        float* dn_outs_ptr = dn_outs_flat.data();
 
-        // 3a. Compute shared expert across ALL 4 cores reusing pre-quantized qx_moe
+        // Scheme D: Partition K experts into hot/cached-first vs cold-miss-last,
+        // and immediately trigger A720 background prefetcher for cold misses so UFS I/O overlaps with shared_expert + hot experts!
+        uint32_t task_order[16];
+        int miss_ids[16];
+        uint32_t n_fast = 0, n_miss = 0;
+        uint32_t miss_pos[16];
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t e = idx[k];
+            bool is_miss = (lw.exp_gu_slot[e] < 0) && (!cold_store_->is_cached(lw.layer_idx, static_cast<int>(e)));
+            if (is_miss) {
+                miss_ids[n_miss] = static_cast<int>(e);
+                miss_pos[n_miss] = k;
+                ++n_miss;
+            } else {
+                task_order[n_fast++] = k;
+            }
+        }
+        for (uint32_t m = 0; m < n_miss; ++m) task_order[n_fast + m] = miss_pos[m];
+        if (n_miss > 0) {
+            cold_store_->prefetch_async(lw.layer_idx, miss_ids, n_miss);
+        }
+
+        // 3a. Compute shared expert across ALL 4 cores reusing pre-quantized qx_moe (overlaps with A720 cold prefetch!)
         {
             thread_local std::vector<float> sh_g, sh_u;
             sh_g.resize(cfg_.shared_expert_intermediate_size);
@@ -1357,11 +1577,11 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             cpu_be->packed_gemv(lw.shared_down_proj.view, sh_g.data(), out.data());
         }
 
-        // 3b. Run the 8 routed experts (exact 8 / 4 = 2 experts/core, direct parallel pread with zero pthread_create!)
+        // 3b. Run the 8 routed experts (hot & LRU-hit experts execute FIRST while A720 finishes prefetching misses!)
         double max_io_ms = 0.0;
         #pragma omp parallel for schedule(dynamic, 1) reduction(max:max_io_ms)
         for (int task = 0; task < static_cast<int>(K); ++task) {
-            const uint32_t k = static_cast<uint32_t>(task);
+            const uint32_t k = task_order[static_cast<uint32_t>(task)];
             const uint32_t e = idx[k];
             const int32_t slot = lw.exp_gu_slot[e];
             std::shared_ptr<const ColdExpertBlob> cblob;
@@ -1385,8 +1605,8 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 gu_v.lut   = gs.lut;
                 if (gu_fmt == QuantFmt::Q4_0) {
                     gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
-                    if (!gs.q4_8x4_owned.empty()) {
-                        gu_v.q4_8x4 = gs.q4_8x4_owned.data() + static_cast<size_t>(slot) * gs.q4_8x4_expert_stride;
+                    if (gs.q4_8x4_ptr) {
+                        gu_v.q4_8x4 = gs.q4_8x4_ptr + static_cast<size_t>(slot) * gs.q4_8x4_expert_stride;
                     }
                     gu_v.x_is_prerotated = false;
                 } else if (gu_fmt == QuantFmt::NVFP4R) {
@@ -1453,8 +1673,8 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 dn_v.lut   = ds.lut;
                 if (dn_fmt == QuantFmt::Q4_0) {
                     dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
-                    if (!ds.q4_8x4_owned.empty()) {
-                        dn_v.q4_8x4 = ds.q4_8x4_owned.data() + static_cast<size_t>(dslot) * ds.q4_8x4_expert_stride;
+                    if (ds.q4_8x4_ptr) {
+                        dn_v.q4_8x4 = ds.q4_8x4_ptr + static_cast<size_t>(dslot) * ds.q4_8x4_expert_stride;
                     }
                 } else if (dn_fmt == QuantFmt::NVFP4R) {
                     dn_v.block_scales = ds.block_scales + static_cast<size_t>(dslot) * ds.bscales_expert_stride;
@@ -1505,9 +1725,9 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             if (dn_fmt == QuantFmt::Q4_0) {
                 thread_local Q8Vec qmid;
                 CpuNeonBackend::quantize_q8_0(mid.data(), I, qmid);
-                cpu_be->q4_0_gemv_prequant(dn_v, qmid, dn_outs[k].data(), false);
+                cpu_be->q4_0_gemv_prequant(dn_v, qmid, dn_outs_ptr + static_cast<size_t>(k) * H, false);
             } else {
-                cpu_be->packed_gemv(dn_v, mid.data(), dn_outs[k].data());
+                cpu_be->packed_gemv(dn_v, mid.data(), dn_outs_ptr + static_cast<size_t>(k) * H);
             }
         }
         prof_.io_ms += max_io_ms;
@@ -1518,7 +1738,8 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
         for (uint32_t d = 0; d < H; ++d) out[d] *= sh_sig;
         for (uint32_t k = 0; k < K; ++k) {
             float w = topw[k];
-            for (uint32_t d = 0; d < H; ++d) out[d] += w * dn_outs[k][d];
+            const float* src = dn_outs_flat.data() + static_cast<size_t>(k) * H;
+            for (uint32_t d = 0; d < H; ++d) out[d] += w * src[d];
         }
         return;
     }
@@ -2590,13 +2811,13 @@ void Qwen4Model::forward_tokens_batch(const int64_t* token_ids, uint32_t M,
                     int32_t dslot = lw.exp_dn_slot[e];
                     gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
                     gu_v.scales_f16 = gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride;
-                    if (!gs.q4_8x4_owned.empty()) {
-                        gu_v.q4_8x4 = gs.q4_8x4_owned.data() + static_cast<size_t>(slot) * gs.q4_8x4_expert_stride;
+                    if (gs.q4_8x4_ptr) {
+                        gu_v.q4_8x4 = gs.q4_8x4_ptr + static_cast<size_t>(slot) * gs.q4_8x4_expert_stride;
                     }
                     dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
                     dn_v.scales_f16 = ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride;
-                    if (!ds.q4_8x4_owned.empty()) {
-                        dn_v.q4_8x4 = ds.q4_8x4_owned.data() + static_cast<size_t>(dslot) * ds.q4_8x4_expert_stride;
+                    if (ds.q4_8x4_ptr) {
+                        dn_v.q4_8x4 = ds.q4_8x4_ptr + static_cast<size_t>(dslot) * ds.q4_8x4_expert_stride;
                     }
                 } else {
                     gu_v.codes = cblob->ptr("gu", "codes");

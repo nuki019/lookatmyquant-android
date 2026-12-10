@@ -91,6 +91,8 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
 
     g_stop_flag.store(false);
     try {
+        // Guarantee the calling Kotlin IO thread AND all OpenMP workers are pinned to the 4x Cortex-X big cores!
+        lamq::Qwen4Model::pin_omp_threads_to_big_cores();
         std::string prompt = jstr_to_std(env, jPrompt);
         auto turn_ids = g_tok->encode_chat_prompt(prompt, enableThinking == JNI_TRUE);
         if (turn_ids.empty()) {

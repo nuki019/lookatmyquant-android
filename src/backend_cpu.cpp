@@ -797,13 +797,12 @@ void CpuNeonBackend::q4_0_gemv_prequant(const PackedMatrixView& W, const Q8Vec& 
         const uint8x16_t mask_lo = vdupq_n_u8(0x0F);
         const bool use_omp = allow_omp && (rows >= 64);
 
-        #pragma omp parallel for schedule(guided, 4) if(use_omp)
-        for (int64_t g = 0; g < static_cast<int64_t>(r8); ++g) {
+        auto run_group = [&](int64_t g) {
             const uint8_t* bp = blks + static_cast<size_t>(g) * nb * 144;
             float32x4_t acc0 = vdupq_n_f32(0.0f);
             float32x4_t acc1 = vdupq_n_f32(0.0f);
             for (uint32_t b = 0; b < nb; ++b) {
-                __builtin_prefetch(bp + (b + 3) * 144, 0, 1);
+                __builtin_prefetch(bp + (b + 4) * 144, 0, 1);
                 const uint8_t* blk = bp + static_cast<size_t>(b) * 144;
                 const auto* sc = reinterpret_cast<const __fp16*>(blk);
                 const uint8_t* qs = blk + 16;
@@ -839,6 +838,14 @@ void CpuNeonBackend::q4_0_gemv_prequant(const PackedMatrixView& W, const Q8Vec& 
                 vst1q_f32(tmp + 4, acc1);
                 for (uint32_t i = 0; i < (rows & 7u); ++i) y[g * 8 + i] = tmp[i];
             }
+        };
+
+        if (nb <= 16) {
+            #pragma omp parallel for schedule(static) if(use_omp)
+            for (int64_t g = 0; g < static_cast<int64_t>(r8); ++g) run_group(g);
+        } else {
+            #pragma omp parallel for schedule(guided, 4) if(use_omp)
+            for (int64_t g = 0; g < static_cast<int64_t>(r8); ++g) run_group(g);
         }
         return;
     }
@@ -1499,6 +1506,29 @@ void CpuNeonBackend::packed_gemv(const PackedMatrixView& W, const float* x, floa
 }
 
 void CpuNeonBackend::dense_gemv_f32(const float* W, uint32_t rows, uint32_t cols, const float* x, float* y) {
+#if defined(__aarch64__)
+    if (rows == 4 && (cols & 7u) == 0) {
+        // 4-row simultaneous NEON fast path for HC inject_w [4, 8192]: reads x ONCE instead of 4x!
+        const float* w0 = W;
+        const float* w1 = W + cols;
+        const float* w2 = W + 2 * static_cast<size_t>(cols);
+        const float* w3 = W + 3 * static_cast<size_t>(cols);
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+        for (uint32_t c = 0; c < cols; c += 4) {
+            float32x4_t xv = vld1q_f32(x + c);
+            a0 = vfmaq_f32(a0, vld1q_f32(w0 + c), xv);
+            a1 = vfmaq_f32(a1, vld1q_f32(w1 + c), xv);
+            a2 = vfmaq_f32(a2, vld1q_f32(w2 + c), xv);
+            a3 = vfmaq_f32(a3, vld1q_f32(w3 + c), xv);
+        }
+        y[0] = vaddvq_f32(a0);
+        y[1] = vaddvq_f32(a1);
+        y[2] = vaddvq_f32(a2);
+        y[3] = vaddvq_f32(a3);
+        return;
+    }
+#endif
     #pragma omp parallel for schedule(guided) if(rows >= 64)
     for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
         y[r] = dot_f32(W + static_cast<size_t>(r) * cols, x, cols);
