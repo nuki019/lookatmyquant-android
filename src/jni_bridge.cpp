@@ -111,7 +111,7 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
         std::vector<int64_t> draft, batch_ids;
         std::vector<float> batch_logits;
         lamq::RuntimeState snap;
-        const bool use_spec = g_model->supports_cpu_batch() && (temperature <= 1e-5f);
+        const bool use_spec = g_model->supports_cpu_batch();
         const size_t V = g_model->config().vocab_size;
 
         auto emit_piece = [&](int64_t tid) {
@@ -159,9 +159,10 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
                 int64_t verified = -1;
                 bool hit_eos = false;
                 for (size_t k = 0; k < draft.size(); ++k) {
-                    verified = lamq::Qwen4Model::sample_from_logits(
-                        batch_logits.data() + k * V, V, temperature, 0.9f, &recent_tokens, 1.12f);
-                    if (verified == draft[k]) {
+                    bool ok = false;
+                    verified = lamq::Qwen4Model::verify_draft_token(
+                        batch_logits.data() + k * V, V, draft[k], temperature, 0.9f, &recent_tokens, 1.12f, ok);
+                    if (ok) {
                         ++accepted;
                         ++spec_accepted;
                         if (is_eos(verified)) { ++generated; hit_eos = true; break; }

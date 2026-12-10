@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         std::vector<int64_t> draft, batch_ids;
         std::vector<float> batch_logits;
         lamq::RuntimeState snap;
-        const bool use_spec = model.supports_cpu_batch() && (temperature <= 1e-5f);
+        const bool use_spec = model.supports_cpu_batch();
         const size_t V = model.config().vocab_size;
 
         auto is_eos = [&](int64_t id) {
@@ -188,9 +188,10 @@ int main(int argc, char** argv) {
                 int64_t verified = -1;
                 bool hit_eos = false;
                 for (size_t k = 0; k < draft.size(); ++k) {
-                    verified = lamq::Qwen4Model::sample_from_logits(
-                        batch_logits.data() + k * V, V, temperature, 0.9f, &recent_tokens, 1.0f);
-                    if (verified == draft[k]) {
+                    bool ok = false;
+                    verified = lamq::Qwen4Model::verify_draft_token(
+                        batch_logits.data() + k * V, V, draft[k], temperature, 0.9f, &recent_tokens, 1.0f, ok);
+                    if (ok) {
                         ++accepted;
                         ++spec_accepted;
                         if (is_eos(verified)) { ++generated; hit_eos = true; break; }

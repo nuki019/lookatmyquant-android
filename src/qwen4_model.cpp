@@ -914,8 +914,7 @@ void Qwen4Model::apply_gdn(const LayerWeights& lw, const std::vector<float>& x, 
         !lw.gdn_in_z.view.s_in && !lw.gdn_in_z.view.s_out && !lw.gdn_in_z.view.lora_rank && !lw.gdn_in_z.view.row_scale) {
         thread_local Q8Vec qx;
         CpuNeonBackend::quantize_q8_0(x.data(), cfg_.hidden_size, qx);
-        cpu_be->q4_0_gemv_prequant(lw.gdn_in_qkv.view, qx, mixed_qkv.data(), true);
-        cpu_be->q4_0_gemv_prequant(lw.gdn_in_z.view,   qx, z.data(), true);
+        cpu_be->q4_0_gemv_prequant_pair(lw.gdn_in_qkv.view, lw.gdn_in_z.view, qx, mixed_qkv.data(), z.data());
     } else {
         backend_->begin_batch();
         backend_->packed_gemv(lw.gdn_in_qkv.view, x.data(), mixed_qkv.data());
@@ -1276,8 +1275,7 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             sh_g.resize(cfg_.shared_expert_intermediate_size);
             sh_u.resize(cfg_.shared_expert_intermediate_size);
             if (lw.shared_gate_proj.view.fmt == QuantFmt::Q4_0 && !lw.shared_gate_proj.view.s_in && !lw.shared_gate_proj.view.s_out && !lw.shared_gate_proj.view.lora_rank && !lw.shared_gate_proj.view.row_scale) {
-                cpu_be->q4_0_gemv_prequant(lw.shared_gate_proj.view, *qx_moe_ptr, sh_g.data(), true);
-                cpu_be->q4_0_gemv_prequant(lw.shared_up_proj.view,   *qx_moe_ptr, sh_u.data(), true);
+                cpu_be->q4_0_gemv_prequant_pair(lw.shared_gate_proj.view, lw.shared_up_proj.view, *qx_moe_ptr, sh_g.data(), sh_u.data());
             } else {
                 cpu_be->packed_gemv(lw.shared_gate_proj.view, x.data(), sh_g.data());
                 cpu_be->packed_gemv(lw.shared_up_proj.view,   x.data(), sh_u.data());
@@ -2670,6 +2668,95 @@ int64_t Qwen4Model::sample_from_logits(const float* logits, size_t vocab,
     float r = dist(rng);
     float acc = 0.0f;
     for (size_t i = 0; i < cutoff; ++i) {
+        acc += cand[i].first;
+        if (r <= acc) return cand[i].second;
+    }
+    return cand[0].second;
+}
+
+int64_t Qwen4Model::verify_draft_token(const float* logits, size_t vocab, int64_t draft_id,
+                                       float temperature, float top_p,
+                                       const std::vector<int64_t>* recent_tokens,
+                                       float rep_penalty, bool& accepted) {
+    if (temperature <= 1e-5f) {
+        int64_t best = sample_from_logits(logits, vocab, 0.0f, top_p, recent_tokens, rep_penalty);
+        accepted = (best == draft_id);
+        return best;
+    }
+
+    // Exact lossless Leviathan rejection sampling for deterministic N-gram draft token:
+    // Accept draft_id with probability p_target(draft_id); else sample from normalized residual p_target \ {draft_id}!
+    thread_local std::vector<float> work;
+    const float* src = logits;
+    if (recent_tokens && !recent_tokens->empty() && rep_penalty > 1.0001f) {
+        work.assign(logits, logits + vocab);
+        size_t start = recent_tokens->size() > 64 ? (recent_tokens->size() - 64) : 0;
+        std::vector<int64_t> uniq(recent_tokens->begin() + start, recent_tokens->end());
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        for (int64_t id : uniq) {
+            if (id >= 0 && static_cast<size_t>(id) < vocab) {
+                float& v = work[static_cast<size_t>(id)];
+                v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+            }
+        }
+        src = work.data();
+    }
+
+    float max_l = *std::max_element(src, src + vocab);
+    const size_t topk = std::min<size_t>(64, vocab);
+    std::vector<std::pair<float, int64_t>> cand;
+    cand.reserve(256);
+    for (size_t i = 0; i < vocab; ++i) {
+        if (src[i] >= max_l - 15.0f * temperature) cand.emplace_back(src[i], static_cast<int64_t>(i));
+    }
+    if (cand.empty()) {
+        int64_t best = static_cast<int64_t>(std::max_element(src, src + vocab) - src);
+        accepted = (best == draft_id);
+        return best;
+    }
+    if (cand.size() > topk) {
+        std::partial_sort(cand.begin(), cand.begin() + topk, cand.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        cand.resize(topk);
+    } else {
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
+    float sum = 0.0f;
+    for (auto& p : cand) { p.first = std::exp((p.first - max_l) / temperature); sum += p.first; }
+    float cum = 0.0f;
+    size_t cutoff = cand.size();
+    for (size_t i = 0; i < cand.size(); ++i) {
+        cum += cand[i].first / sum;
+        if (cum >= top_p) { cutoff = i + 1; break; }
+    }
+    float sub_sum = 0.0f;
+    float p_draft = 0.0f;
+    for (size_t i = 0; i < cutoff; ++i) {
+        sub_sum += cand[i].first;
+        if (cand[i].second == draft_id) p_draft = cand[i].first;
+    }
+    p_draft /= std::max(sub_sum, 1e-20f);
+
+    static std::mt19937 rng(42);
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+    if (u01(rng) < p_draft) {
+        accepted = true;
+        return draft_id;
+    }
+
+    // Rejected: sample from residual distribution excluding draft_id
+    accepted = false;
+    float res_sum = 0.0f;
+    for (size_t i = 0; i < cutoff; ++i) {
+        if (cand[i].second != draft_id) res_sum += cand[i].first;
+    }
+    if (res_sum <= 1e-20f) return cand[0].second;
+    float r = u01(rng) * res_sum;
+    float acc = 0.0f;
+    for (size_t i = 0; i < cutoff; ++i) {
+        if (cand[i].second == draft_id) continue;
         acc += cand[i].first;
         if (r <= acc) return cand[i].second;
     }

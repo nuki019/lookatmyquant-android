@@ -277,6 +277,11 @@ public:
                                       float temperature = 0.0f, float top_p = 0.95f,
                                       const std::vector<int64_t>* recent_tokens = nullptr,
                                       float rep_penalty = 1.0f);
+    // Exact lossless speculative verification for both greedy (temp==0) and stochastic (temp>0) sampling!
+    static int64_t verify_draft_token(const float* logits, size_t vocab, int64_t draft_id,
+                                      float temperature, float top_p,
+                                      const std::vector<int64_t>* recent_tokens,
+                                      float rep_penalty, bool& accepted);
 
     const Qwen4Config& config() const { return cfg_; }
     const IComputeBackend& backend() const { return *backend_; }

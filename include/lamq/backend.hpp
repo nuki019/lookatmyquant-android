@@ -101,6 +101,8 @@ public:
     // Pre-quantized Q8_0 activation helpers (avoids redundant per-matrix quantization in MoE/GDN/QSA)
     static void quantize_q8_0(const float* x, uint32_t cols, Q8Vec& out);
     void q4_0_gemv_prequant(const PackedMatrixView& W, const Q8Vec& qx, float* y, bool allow_omp = true);
+    void q4_0_gemv_prequant_pair(const PackedMatrixView& W0, const PackedMatrixView& W1,
+                                 const Q8Vec& qx, float* y0, float* y1);
     void q8_0_gemv_prequant(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
                             const Q8Vec& qx, float* y, bool allow_omp = true);
 
