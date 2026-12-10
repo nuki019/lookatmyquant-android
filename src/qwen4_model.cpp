@@ -573,30 +573,6 @@ bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
 
     logits_.resize(cfg_.vocab_size);
     reset_state();
-
-#if defined(__ANDROID__) && defined(_OPENMP)
-    // Q4_0 sdot scales best to 6 performance cores (measured 27.3 GB/s on Dimensity 9400)
-    if (!std::getenv("OMP_NUM_THREADS") && !layers_.empty() &&
-        layers_[0].attn_hc_down.view.fmt == QuantFmt::Q4_0 && omp_get_max_threads() >= 6) {
-        omp_set_num_threads(6);
-        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
-        if (ncpus >= 6 && ncpus <= 64) {
-            std::vector<std::pair<long, int>> freqs;
-            for (int c = 0; c < static_cast<int>(ncpus); ++c) {
-                std::ifstream ifs("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
-                long f = 0;
-                if (ifs >> f) freqs.emplace_back(f, c);
-            }
-            if (freqs.size() >= 6) {
-                std::sort(freqs.begin(), freqs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                cpu_set_t mask;
-                CPU_ZERO(&mask);
-                for (int i = 0; i < 6; ++i) CPU_SET(freqs[static_cast<size_t>(i)].second, &mask);
-                ::sched_setaffinity(0, sizeof(mask), &mask);
-            }
-        }
-    }
-#endif
     return true;
 }
 

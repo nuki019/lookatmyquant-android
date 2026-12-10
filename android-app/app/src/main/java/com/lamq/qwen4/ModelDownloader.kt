@@ -39,6 +39,13 @@ data class DownloadProgress(
 object ModelPresets {
     val ALL = listOf(
         ModelPreset(
+            title = "3.5GB 极速 Q4_0 重打包版（本地转换，5–7+ tok/s）",
+            repoId = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB",
+            folderName = "Qwen4-35B-A3B-3.5GB-Q4_0",
+            ramHint = "~3.6 GB RAM",
+            diskHint = "~24.8 GB 磁盘"
+        ),
+        ModelPreset(
             title = "3.5GB 手机冷热分层版（推荐 8–12GB 手机）",
             repoId = "shinmegamiboson/Qwen4-35B-A3B-LookAtMyQuant-3.5-10.6GB",
             folderName = "Qwen4-35B-A3B-3.5GB-split",

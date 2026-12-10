@@ -540,6 +540,10 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
 
             float32x4_t acc = vdupq_n_f32(0.0f);
             for (uint32_t b = 0; b < nb; ++b) {
+                __builtin_prefetch(qr0 + b * 16 + 128, 0, 1);
+                __builtin_prefetch(qr1 + b * 16 + 128, 0, 1);
+                __builtin_prefetch(qr2 + b * 16 + 128, 0, 1);
+                __builtin_prefetch(qr3 + b * 16 + 128, 0, 1);
                 int8x16_t x0 = vld1q_s8(qx + b * 32);
                 int8x16_t x1 = vld1q_s8(qx + b * 32 + 16);
 
@@ -560,12 +564,8 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
                 int32x4_t p01 = vpaddq_s32(d0, d1);
                 int32x4_t p23 = vpaddq_s32(d2, d3);
                 int32x4_t sums = vpaddq_s32(p01, p23);
-                float32x4_t sc = {
-                    static_cast<float>(sr0[b]) * sx[b],
-                    static_cast<float>(sr1[b]) * sx[b],
-                    static_cast<float>(sr2[b]) * sx[b],
-                    static_cast<float>(sr3[b]) * sx[b]
-                };
+                float16x4_t sh = {sr0[b], sr1[b], sr2[b], sr3[b]};
+                float32x4_t sc = vmulq_n_f32(vcvt_f32_f16(sh), sx[b]);
                 acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), sc);
             }
             vst1q_f32(y + r, acc);
