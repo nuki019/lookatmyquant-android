@@ -111,7 +111,7 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
         std::vector<int64_t> draft, batch_ids;
         std::vector<float> batch_logits;
         lamq::RuntimeState snap;
-        const bool use_spec = g_model->supports_cpu_batch();
+        const bool use_spec = g_model->supports_cpu_batch() && (temperature <= 1e-5f);
         const size_t V = g_model->config().vocab_size;
 
         auto emit_piece = [&](int64_t tid) {

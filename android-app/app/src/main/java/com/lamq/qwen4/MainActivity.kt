@@ -308,7 +308,7 @@ class MainActivity : AppCompatActivity() {
 
             val stats = withContext(Dispatchers.IO) {
                 LamqEngine.nativeGenerate(
-                    prompt, 256, 0.6f, thinking,
+                    prompt, 256, 0.35f, thinking,
                     object : TokenCallback {
                         override fun onTokenBytes(bytes: ByteArray) {
                             val now = System.currentTimeMillis()

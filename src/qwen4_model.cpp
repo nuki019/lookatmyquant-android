@@ -1996,6 +1996,7 @@ const std::vector<float>& Qwen4Model::forward_token(int64_t token_id) {
 }
 
 bool Qwen4Model::supports_cpu_batch() const {
+    if (std::getenv("LAMQ_NO_BATCH")) return false;
     if (!dynamic_cast<const CpuNeonBackend*>(backend_.get())) return false;
     auto is_pure_q4 = [](const PackedLinear& pl) {
         const auto& v = pl.view;

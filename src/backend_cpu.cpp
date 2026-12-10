@@ -849,12 +849,12 @@ void CpuNeonBackend::q4_0_gemm_prequant(const PackedMatrixView& W, const Q8Vec* 
                 };
 
                 dot_tok(0, acc0);
-                dot_tok(1, acc1);
+                if (mc >= 2) dot_tok(1, acc1);
                 if (mc >= 3) dot_tok(2, acc2);
                 if (mc >= 4) dot_tok(3, acc3);
             }
             vst1q_f32(yptrs[0] + r, acc0);
-            vst1q_f32(yptrs[1] + r, acc1);
+            if (mc >= 2) vst1q_f32(yptrs[1] + r, acc1);
             if (mc >= 3) vst1q_f32(yptrs[2] + r, acc2);
             if (mc >= 4) vst1q_f32(yptrs[3] + r, acc3);
         }
@@ -931,11 +931,13 @@ void CpuNeonBackend::q8_0_gemm_prequant(const int8_t* wq, const float* ws, uint3
                     int32x4_t sums = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
                     acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), vmulq_n_f32(sw, sptrs[j][b]));
                 };
-                dt(0, acc0); dt(1, acc1);
+                dt(0, acc0);
+                if (mc >= 2) dt(1, acc1);
                 if (mc >= 3) dt(2, acc2);
                 if (mc >= 4) dt(3, acc3);
             }
-            vst1q_f32(yptrs[0] + r, acc0); vst1q_f32(yptrs[1] + r, acc1);
+            vst1q_f32(yptrs[0] + r, acc0);
+            if (mc >= 2) vst1q_f32(yptrs[1] + r, acc1);
             if (mc >= 3) vst1q_f32(yptrs[2] + r, acc2);
             if (mc >= 4) vst1q_f32(yptrs[3] + r, acc3);
         }
