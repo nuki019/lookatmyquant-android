@@ -196,9 +196,9 @@ struct RuntimeState {
     std::vector<int64_t> ple_prev_ctx; // [ngram_size - 1]
     // PLE dilated conv state: [9, 8192]
     std::vector<float> ple_conv_state;
-    // Per-layer GDN state (for linear_attention layers)
-    std::vector<std::vector<float>> gdn_conv_state; // [3 * 8192]
-    std::vector<std::vector<float>> gdn_rec_state;  // [32 * 128 * 128]
+    // Per-layer GDN state (for linear_attention layers) — FP16 storage halves DRAM traffic!
+    std::vector<std::vector<float>>    gdn_conv_state; // [3 * 8192]
+    std::vector<std::vector<uint16_t>> gdn_rec_state;  // [32 * 128 * 128] FP16
     // Per-layer QSA KV cache & indexer state (for full_attention layers)
     std::vector<std::vector<int8_t>>  qsa_k_q8;     // [2, max_ctx, 256]
     std::vector<std::vector<int8_t>>  qsa_v_q8;     // [2, max_ctx, 256]

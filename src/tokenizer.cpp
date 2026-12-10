@@ -184,13 +184,25 @@ std::vector<int64_t> Qwen4Tokenizer::encode_chat_prompt(const std::string& user_
     push_special("<|im_end|>");
     append(encode("\n"));
     push_special("<|im_start|>");
-    append(encode(enable_thinking ? "assistant\n<think>\n" : "assistant\n"));
+    append(encode("assistant\n"));
+    if (enable_thinking) {
+        push_special("<think>");
+        append(encode("\n"));
+    } else {
+        // Official Qwen3/Qwen4 non-thinking template: prefill empty <think>\n\n</think>\n\n
+        push_special("<think>");
+        append(encode("\n\n"));
+        push_special("</think>");
+        append(encode("\n\n"));
+    }
     return ids;
 }
 
 std::string Qwen4Tokenizer::decode_token(int64_t id) const {
     if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return "";
     const std::string& tok = id_to_token_[static_cast<size_t>(id)];
+    if (tok == "<think>")  return "\n【思考】\n";
+    if (tok == "</think>") return "\n\n【回答】\n";
     if (special_tokens_.find(tok) != special_tokens_.end()) return "";
 
     std::string out;

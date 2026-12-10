@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         )
         spLru.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item,
-            listOf("512M", "1024M", "2048M", "256M", "128M")
+            listOf("2048M", "3072M", "4096M", "1024M", "512M", "256M")
         )
 
         btnDownload.setOnClickListener { toggleDownload() }
@@ -222,11 +222,12 @@ class MainActivity : AppCompatActivity() {
             else -> "cpu"
         }
         val lruMb = when (spLru.selectedItemPosition) {
-            0 -> 512
-            1 -> 1024
-            2 -> 2048
-            3 -> 256
-            else -> 128
+            0 -> 2048
+            1 -> 3072
+            2 -> 4096
+            3 -> 1024
+            4 -> 512
+            else -> 256
         }
 
         btnLoad.isEnabled = false
@@ -266,9 +267,9 @@ class MainActivity : AppCompatActivity() {
         if (prompt.isEmpty()) return
         etPrompt.setText("")
 
-        appendChat("\n\n【用户】\n$prompt\n\n【Qwen4】\n")
-        btnSend.text = "停止"
         val thinking = cbThinking.isChecked
+        appendChat(if (thinking) "\n\n【用户】\n$prompt\n\n【Qwen4】\n【思考】\n" else "\n\n【用户】\n$prompt\n\n【Qwen4】\n")
+        btnSend.text = "停止"
 
         genJob = scope.launch {
             val pendingBytes = java.io.ByteArrayOutputStream()

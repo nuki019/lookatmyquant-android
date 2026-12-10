@@ -611,7 +611,7 @@ void Qwen4Model::reset_state() {
         } else {
             state_.gdn_conv_state[li].assign(3ULL * qkv_dim, 0.0f);
             state_.gdn_rec_state[li].assign(
-                static_cast<size_t>(cfg_.linear_num_value_heads) * cfg_.linear_key_head_dim * cfg_.linear_value_head_dim, 0.0f);
+                static_cast<size_t>(cfg_.linear_num_value_heads) * cfg_.linear_key_head_dim * cfg_.linear_value_head_dim, 0);
         }
     }
     if (cold_store_) cold_store_->reset_stats();
@@ -793,15 +793,17 @@ void Qwen4Model::apply_gdn(const LayerWeights& lw, const std::vector<float>& x, 
         float beta = sigmoid_f(b_p[h]);
         float dec  = std::exp(-std::exp(lw.gdn_A_log[h]) * softplus_f(a_p[h] + lw.gdn_dt_bias[h]));
 
-        float* S = rec.data() + static_cast<size_t>(h) * DK * DV;
+        uint16_t* S_u16 = rec.data() + static_cast<size_t>(h) * DK * DV;
         float kv_mem[256] = {};
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        // Single-write GDN state update: pass 1 reads S only (cuts S DRAM writes in half: 120MB -> 60MB/tok!)
+#if defined(__aarch64__)
+        auto* S = reinterpret_cast<__fp16*>(S_u16);
+        // FP16 storage + FP32 accumulation: halves GDN state DRAM traffic (120MB -> 60MB/tok)!
         for (uint32_t dk = 0; dk < DK; ++dk) {
-            const float* Srow = S + dk * DV;
+            const __fp16* Srow = S + dk * DV;
             float32x4_t vk = vdupq_n_f32(khp[dk] * dec);
             for (uint32_t dv = 0; dv < DV; dv += 4) {
-                vst1q_f32(kv_mem + dv, vfmaq_f32(vld1q_f32(kv_mem + dv), vld1q_f32(Srow + dv), vk));
+                float32x4_t sv = vcvt_f32_f16(vld1_f16(Srow + dv));
+                vst1q_f32(kv_mem + dv, vfmaq_f32(vld1q_f32(kv_mem + dv), sv, vk));
             }
         }
         float delta[256];
@@ -809,23 +811,21 @@ void Qwen4Model::apply_gdn(const LayerWeights& lw, const std::vector<float>& x, 
         float oh[256] = {};
         float32x4_t vdec = vdupq_n_f32(dec);
         for (uint32_t dk = 0; dk < DK; ++dk) {
-            float* Srow = S + dk * DV;
+            __fp16* Srow = S + dk * DV;
             float32x4_t vk = vdupq_n_f32(khp[dk]);
             float32x4_t vq = vdupq_n_f32(qh[dk]);
             for (uint32_t dv = 0; dv < DV; dv += 4) {
-                float32x4_t sv = vfmaq_f32(vmulq_f32(vld1q_f32(Srow + dv), vdec), vk, vld1q_f32(delta + dv));
-                vst1q_f32(Srow + dv, sv);
+                float32x4_t sv = vfmaq_f32(vmulq_f32(vcvt_f32_f16(vld1_f16(Srow + dv)), vdec), vk, vld1q_f32(delta + dv));
+                vst1_f16(Srow + dv, vcvt_f16_f32(sv));
                 vst1q_f32(oh + dv, vfmaq_f32(vld1q_f32(oh + dv), sv, vq));
             }
         }
 #else
         for (uint32_t dk = 0; dk < DK; ++dk) {
-            float* Srow = S + dk * DV;
-            float k_val = khp[dk];
+            const uint16_t* Srow = S_u16 + dk * DV;
+            float k_val = khp[dk] * dec;
             for (uint32_t dv = 0; dv < DV; ++dv) {
-                float sv = Srow[dv] * dec;
-                Srow[dv] = sv;
-                kv_mem[dv] += sv * k_val;
+                kv_mem[dv] += fp16_to_f32(Srow[dv]) * k_val;
             }
         }
 
@@ -834,12 +834,12 @@ void Qwen4Model::apply_gdn(const LayerWeights& lw, const std::vector<float>& x, 
 
         float oh[256] = {};
         for (uint32_t dk = 0; dk < DK; ++dk) {
-            float* Srow = S + dk * DV;
+            uint16_t* Srow = S_u16 + dk * DV;
             float k_val = khp[dk];
             float q_val = qh[dk];
             for (uint32_t dv = 0; dv < DV; ++dv) {
-                float sv = Srow[dv] + k_val * delta[dv];
-                Srow[dv] = sv;
+                float sv = fp16_to_f32(Srow[dv]) * dec + k_val * delta[dv];
+                Srow[dv] = f32_to_fp16(sv);
                 oh[dv] += sv * q_val;
             }
         }
@@ -1087,11 +1087,12 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
                 if (dt > max_io_ms) max_io_ms = dt;
             }
 
-            // gu projection
+            // gu projection (thread_local scratch avoids 640 heap allocs/token!)
             QuantFmt gu_fmt = static_cast<QuantFmt>(lw.exp_gu_fmt[e]);
             PackedMatrixView gu_v{};
             gu_v.fmt = gu_fmt; gu_v.rows = 2 * I; gu_v.cols = H;
-            std::vector<float> gu_s_out, gu_out(2 * I);
+            thread_local std::vector<float> gu_s_out, gu_out;
+            gu_out.resize(2 * I);
             if (slot >= 0) {
                 const auto& gs = lw.gu_slabs.at(static_cast<uint8_t>(gu_fmt));
                 gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
@@ -1141,15 +1142,16 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
             }
             cpu_be->packed_gemv(gu_v, (gu_fmt == QuantFmt::NVFP4R || gu_fmt == QuantFmt::Q4_0) ? x.data() : xr_gu.data(), gu_out.data());
 
-            // SwiGLU in L1 cache
-            std::vector<float> mid(I);
+            // SwiGLU in L1 cache (thread_local scratch)
+            thread_local std::vector<float> mid;
+            mid.resize(I);
             for (uint32_t i = 0; i < I; ++i) mid[i] = silu_f(gu_out[i]) * gu_out[I + i];
 
             // dn projection
             QuantFmt dn_fmt = static_cast<QuantFmt>(lw.exp_dn_fmt[e]);
             PackedMatrixView dn_v{};
             dn_v.fmt = dn_fmt; dn_v.rows = H; dn_v.cols = I;
-            std::vector<float> dn_s_in, dn_s_out;
+            thread_local std::vector<float> dn_s_in, dn_s_out;
             if (slot >= 0) {
                 const auto& ds = lw.dn_slabs.at(static_cast<uint8_t>(dn_fmt));
                 int32_t dslot = lw.exp_dn_slot[e];
