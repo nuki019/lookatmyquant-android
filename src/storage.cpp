@@ -56,6 +56,7 @@ void ColdExpertLRUStore::register_layer(
             p.nbytes = static_cast<size_t>(pval.at("nbytes").as_int());
             p.offset_in_blob = pos;
             pos += p.nbytes;
+            e.part_map.emplace(p.side + "." + p.name, p);
             e.parts.push_back(std::move(p));
         }
         ls->entries.emplace(exp_id, std::move(e));
@@ -87,11 +88,10 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
     auto blob = std::make_shared<ColdExpertBlob>();
     blob->gu_fmt = entry.gu_fmt;
     blob->dn_fmt = entry.dn_fmt;
-    blob->raw.resize(entry.nbytes);
-    ls->file.pread_exact(blob->raw.data(), entry.nbytes, entry.file_offset);
-    for (const auto& p : entry.parts) {
-        blob->part_map.emplace(p.side + "." + p.name, p);
-    }
+    blob->entry = &entry;
+    blob->raw.reset(new uint8_t[entry.nbytes]); // uninitialized: avoids 1MB memset before pread!
+    blob->raw_size = entry.nbytes;
+    ls->file.pread_exact(blob->raw.get(), entry.nbytes, entry.file_offset);
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -108,7 +108,7 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
                     lru_list_.pop_back();
                     auto vit = cache_.find(victim);
                     if (vit != cache_.end()) {
-                        current_bytes_ -= vit->second.blob->raw.size();
+                        current_bytes_ -= vit->second.blob->raw_size;
                         cache_.erase(vit);
                     }
                 }

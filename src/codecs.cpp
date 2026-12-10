@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace lamq {
 
@@ -185,18 +188,36 @@ void fwht_pow2_inplace(float* __restrict x, size_t n) {
         for (size_t i = 0; i < n; i += step) {
             float* __restrict p0 = x + i;
             float* __restrict p1 = x + i + h;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            for (size_t j = 0; j < h; j += 4) {
+                float32x4_t va = vld1q_f32(p0 + j);
+                float32x4_t vb = vld1q_f32(p1 + j);
+                vst1q_f32(p0 + j, vaddq_f32(va, vb));
+                vst1q_f32(p1 + j, vsubq_f32(va, vb));
+            }
+#else
             for (size_t j = 0; j < h; ++j) {
                 float a = p0[j];
                 float b = p1[j];
                 p0[j] = a + b;
                 p1[j] = a - b;
             }
+#endif
         }
     }
     const float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(n));
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t vsc = vdupq_n_f32(inv_sqrt_n);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vsc));
+    }
+    for (; i < n; ++i) x[i] *= inv_sqrt_n;
+#else
     for (size_t i = 0; i < n; ++i) {
         x[i] *= inv_sqrt_n;
     }
+#endif
 }
 
 void block16_rht_in(const float* x, const float* s_blk, float* out, size_t n) {
@@ -211,7 +232,19 @@ void block16_rht_in(const float* x, const float* s_blk, float* out, size_t n) {
 }
 
 void unpack_signs(const uint8_t* packed, float* out, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint8_t b = packed[i >> 3];
+        out[i]     = (b & 1u)   ? 1.0f : -1.0f;
+        out[i + 1] = (b & 2u)   ? 1.0f : -1.0f;
+        out[i + 2] = (b & 4u)   ? 1.0f : -1.0f;
+        out[i + 3] = (b & 8u)   ? 1.0f : -1.0f;
+        out[i + 4] = (b & 16u)  ? 1.0f : -1.0f;
+        out[i + 5] = (b & 32u)  ? 1.0f : -1.0f;
+        out[i + 6] = (b & 64u)  ? 1.0f : -1.0f;
+        out[i + 7] = (b & 128u) ? 1.0f : -1.0f;
+    }
+    for (; i < n; ++i) {
         uint8_t bit = (packed[i >> 3] >> (i & 7)) & 1u;
         out[i] = bit ? 1.0f : -1.0f;
     }

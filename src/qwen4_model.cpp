@@ -16,6 +16,15 @@
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+#if defined(__ANDROID__)
+#include <cstdlib>
+#include <fstream>
+#include <sched.h>
+#include <unistd.h>
+#endif
 
 namespace lamq {
 
@@ -262,6 +271,37 @@ void Qwen4Model::load_packed_linear(
 }
 
 bool Qwen4Model::load(const std::string& model_dir, const LoadOptions& opts) {
+#if defined(__ANDROID__)
+    // Cap OpenMP threads to 4 performance cores on mobile SoCs unless user overrides OMP_NUM_THREADS
+    ::setenv("KMP_BLOCKTIME", "0", 0);
+#if defined(_OPENMP)
+    if (!std::getenv("OMP_NUM_THREADS") && omp_get_max_threads() > 4) {
+        omp_set_num_threads(4);
+    }
+#endif
+    // Auto-pin process to the top 4 highest-frequency performance cores (Cortex-X925/X4/A720)
+    {
+        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (ncpus > 4 && ncpus <= 64) {
+            std::vector<std::pair<long, int>> freqs;
+            freqs.reserve(static_cast<size_t>(ncpus));
+            for (int c = 0; c < static_cast<int>(ncpus); ++c) {
+                std::ifstream ifs("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+                long f = 0;
+                if (ifs >> f) freqs.emplace_back(f, c);
+            }
+            if (freqs.size() >= 4) {
+                std::sort(freqs.begin(), freqs.end(), [](const auto& a, const auto& b) {
+                    return a.first > b.first;
+                });
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                for (int i = 0; i < 4; ++i) CPU_SET(freqs[static_cast<size_t>(i)].second, &mask);
+                ::sched_setaffinity(0, sizeof(mask), &mask);
+            }
+        }
+    }
+#endif
     opts_ = opts;
     cfg_ = Qwen4Config::load_from_dir(model_dir);
     backend_ = create_backend(opts.backend_mode, opts.shader_dir);
@@ -745,25 +785,24 @@ void Qwen4Model::apply_gdn(const LayerWeights& lw, const std::vector<float>& x, 
         float* S = rec.data() + static_cast<size_t>(h) * DK * DV;
         float kv_mem[256] = {};
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        float32x4_t vdec = vdupq_n_f32(dec);
+        // Single-write GDN state update: pass 1 reads S only (cuts S DRAM writes in half: 120MB -> 60MB/tok!)
         for (uint32_t dk = 0; dk < DK; ++dk) {
-            float* Srow = S + dk * DV;
-            float32x4_t vk = vdupq_n_f32(khp[dk]);
+            const float* Srow = S + dk * DV;
+            float32x4_t vk = vdupq_n_f32(khp[dk] * dec);
             for (uint32_t dv = 0; dv < DV; dv += 4) {
-                float32x4_t sv = vmulq_f32(vld1q_f32(Srow + dv), vdec);
-                vst1q_f32(Srow + dv, sv);
-                vst1q_f32(kv_mem + dv, vfmaq_f32(vld1q_f32(kv_mem + dv), sv, vk));
+                vst1q_f32(kv_mem + dv, vfmaq_f32(vld1q_f32(kv_mem + dv), vld1q_f32(Srow + dv), vk));
             }
         }
         float delta[256];
         for (uint32_t dv = 0; dv < DV; ++dv) delta[dv] = (vh[dv] - kv_mem[dv]) * beta;
         float oh[256] = {};
+        float32x4_t vdec = vdupq_n_f32(dec);
         for (uint32_t dk = 0; dk < DK; ++dk) {
             float* Srow = S + dk * DV;
             float32x4_t vk = vdupq_n_f32(khp[dk]);
             float32x4_t vq = vdupq_n_f32(qh[dk]);
             for (uint32_t dv = 0; dv < DV; dv += 4) {
-                float32x4_t sv = vfmaq_f32(vld1q_f32(Srow + dv), vk, vld1q_f32(delta + dv));
+                float32x4_t sv = vfmaq_f32(vmulq_f32(vld1q_f32(Srow + dv), vdec), vk, vld1q_f32(delta + dv));
                 vst1q_f32(Srow + dv, sv);
                 vst1q_f32(oh + dv, vfmaq_f32(vld1q_f32(oh + dv), sv, vq));
             }
@@ -1004,7 +1043,157 @@ void Qwen4Model::apply_moe(const LayerWeights& lw, const std::vector<float>& x, 
         return (git != global_luts_.end()) ? git->second.data() : nullptr;
     };
 
-    // 3. Stage A Batch (10 independent GEMVs -> 1 GPU submit): shared_gate + shared_up + 8x routed gu
+    // 3. Fast Path for CPU Backend: Zero-Barrier Expert-Parallel MoE (overlaps Cold Flash IO with compute!)
+    if (auto* cpu_be = dynamic_cast<CpuNeonBackend*>(backend_.get())) {
+        out.assign(H, 0.0f);
+        std::vector<std::vector<float>> dn_outs(K, std::vector<float>(H));
+        double max_io_ms = 0.0;
+
+        #pragma omp parallel for schedule(dynamic, 1) reduction(max:max_io_ms)
+        for (int task = 0; task < static_cast<int>(K) + 1; ++task) {
+            if (task == static_cast<int>(K)) {
+                // Shared expert runs completely in parallel with routed experts
+                std::vector<float> sh_g(cfg_.shared_expert_intermediate_size);
+                std::vector<float> sh_u(cfg_.shared_expert_intermediate_size);
+                cpu_be->packed_gemv(lw.shared_gate_proj.view, x.data(), sh_g.data());
+                cpu_be->packed_gemv(lw.shared_up_proj.view,   x.data(), sh_u.data());
+                for (size_t i = 0; i < sh_g.size(); ++i) sh_g[i] = silu_f(sh_g[i]) * sh_u[i];
+                cpu_be->packed_gemv(lw.shared_down_proj.view, sh_g.data(), out.data());
+                continue;
+            }
+            const uint32_t k = static_cast<uint32_t>(task);
+            const uint32_t e = idx[k];
+            const int32_t slot = lw.exp_gu_slot[e];
+            std::shared_ptr<const ColdExpertBlob> cblob;
+            if (slot < 0) {
+                auto t0 = std::chrono::steady_clock::now();
+                cblob = cold_store_->get(lw.layer_idx, static_cast<int>(e));
+                auto t1 = std::chrono::steady_clock::now();
+                double dt = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (dt > max_io_ms) max_io_ms = dt;
+            }
+
+            // gu projection
+            QuantFmt gu_fmt = static_cast<QuantFmt>(lw.exp_gu_fmt[e]);
+            PackedMatrixView gu_v{};
+            gu_v.fmt = gu_fmt; gu_v.rows = 2 * I; gu_v.cols = H;
+            std::vector<float> gu_s_out, gu_out(2 * I);
+            if (slot >= 0) {
+                const auto& gs = lw.gu_slabs.at(static_cast<uint8_t>(gu_fmt));
+                gu_v.codes = gs.codes + static_cast<size_t>(slot) * gs.codes_expert_stride;
+                gu_v.lut   = gs.lut;
+                if (gu_fmt == QuantFmt::NVFP4R) {
+                    gu_v.block_scales = gs.block_scales + static_cast<size_t>(slot) * gs.bscales_expert_stride;
+                    gu_v.outer = gs.outer[slot];
+                    gu_v.s_blk = gs.s_blk ? (gs.s_blk + static_cast<size_t>(slot) * 16) : nullptr;
+                    gu_v.x_is_prerotated = false;
+                } else {
+                    gu_v.scales_f16 = gs.scales_f16 ? (gs.scales_f16 + static_cast<size_t>(slot) * gs.scales_expert_stride) : nullptr;
+                    gu_v.scales_f32 = gs.scales_f32 ? (gs.scales_f32 + static_cast<size_t>(slot) * gs.scales_expert_stride) : nullptr;
+                    gu_v.x_is_prerotated = true;
+                    if (gs.out_rot && gs.s_out_bits) {
+                        gu_s_out.resize(2 * I);
+                        unpack_signs(gs.s_out_bits + static_cast<size_t>(slot) * gs.sout_bits_stride, gu_s_out.data(), 2 * I);
+                        gu_v.s_out = gu_s_out.data();
+                    }
+                }
+            } else {
+                gu_v.codes = cblob->ptr("gu", "codes");
+                gu_v.lut   = resolve_lut(lw.lut_overrides_gu, gu_fmt);
+                if (gu_fmt == QuantFmt::NVFP4R) {
+                    gu_v.block_scales = cblob->ptr("gu", "block_scales");
+                    gu_v.outer = *reinterpret_cast<const float*>(cblob->ptr("gu", "outer"));
+                    gu_v.s_blk = reinterpret_cast<const float*>(cblob->ptr("gu", "s_blk"));
+                    gu_v.x_is_prerotated = false;
+                } else {
+                    const auto* sp = cblob->part("gu", "scales");
+                    if (sp->dtype == DType::F16) gu_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("gu", "scales"));
+                    else gu_v.scales_f32 = reinterpret_cast<const float*>(cblob->ptr("gu", "scales"));
+                    gu_v.x_is_prerotated = true;
+                    auto or_it = lw.gu_out_rot.find(static_cast<uint8_t>(gu_fmt));
+                    bool do_or = (or_it == lw.gu_out_rot.end()) ? true : or_it->second;
+                    if (do_or && cblob->ptr("gu", "s_out_bits")) {
+                        gu_s_out.resize(2 * I);
+                        unpack_signs(cblob->ptr("gu", "s_out_bits"), gu_s_out.data(), 2 * I);
+                        gu_v.s_out = gu_s_out.data();
+                    }
+                }
+            }
+            cpu_be->packed_gemv(gu_v, (gu_fmt == QuantFmt::NVFP4R) ? x.data() : xr_gu.data(), gu_out.data());
+
+            // SwiGLU in L1 cache
+            std::vector<float> mid(I);
+            for (uint32_t i = 0; i < I; ++i) mid[i] = silu_f(gu_out[i]) * gu_out[I + i];
+
+            // dn projection
+            QuantFmt dn_fmt = static_cast<QuantFmt>(lw.exp_dn_fmt[e]);
+            PackedMatrixView dn_v{};
+            dn_v.fmt = dn_fmt; dn_v.rows = H; dn_v.cols = I;
+            std::vector<float> dn_s_in, dn_s_out;
+            if (slot >= 0) {
+                const auto& ds = lw.dn_slabs.at(static_cast<uint8_t>(dn_fmt));
+                int32_t dslot = lw.exp_dn_slot[e];
+                dn_v.codes = ds.codes + static_cast<size_t>(dslot) * ds.codes_expert_stride;
+                dn_v.lut   = ds.lut;
+                if (dn_fmt == QuantFmt::NVFP4R) {
+                    dn_v.block_scales = ds.block_scales + static_cast<size_t>(dslot) * ds.bscales_expert_stride;
+                    dn_v.outer = ds.outer[dslot];
+                    dn_v.s_blk = ds.s_blk ? (ds.s_blk + static_cast<size_t>(dslot) * 16) : nullptr;
+                } else {
+                    dn_v.scales_f16 = ds.scales_f16 ? (ds.scales_f16 + static_cast<size_t>(dslot) * ds.scales_expert_stride) : nullptr;
+                    dn_v.scales_f32 = ds.scales_f32 ? (ds.scales_f32 + static_cast<size_t>(dslot) * ds.scales_expert_stride) : nullptr;
+                    if (ds.s_in_bits) {
+                        dn_s_in.resize(I);
+                        unpack_signs(ds.s_in_bits + static_cast<size_t>(dslot) * ds.sin_bits_stride, dn_s_in.data(), I);
+                        dn_v.s_in = dn_s_in.data();
+                    }
+                    if (ds.out_rot && ds.s_out_bits) {
+                        dn_s_out.resize(H);
+                        unpack_signs(ds.s_out_bits + static_cast<size_t>(dslot) * ds.sout_bits_stride, dn_s_out.data(), H);
+                        dn_v.s_out = dn_s_out.data();
+                    }
+                }
+            } else {
+                dn_v.codes = cblob->ptr("dn", "codes");
+                dn_v.lut   = resolve_lut(lw.lut_overrides_dn, dn_fmt);
+                if (dn_fmt == QuantFmt::NVFP4R) {
+                    dn_v.block_scales = cblob->ptr("dn", "block_scales");
+                    dn_v.outer = *reinterpret_cast<const float*>(cblob->ptr("dn", "outer"));
+                    dn_v.s_blk = reinterpret_cast<const float*>(cblob->ptr("dn", "s_blk"));
+                } else {
+                    const auto* sp = cblob->part("dn", "scales");
+                    if (sp->dtype == DType::F16) dn_v.scales_f16 = reinterpret_cast<const uint16_t*>(cblob->ptr("dn", "scales"));
+                    else dn_v.scales_f32 = reinterpret_cast<const float*>(cblob->ptr("dn", "scales"));
+                    if (cblob->ptr("dn", "s_in_bits")) {
+                        dn_s_in.resize(I);
+                        unpack_signs(cblob->ptr("dn", "s_in_bits"), dn_s_in.data(), I);
+                        dn_v.s_in = dn_s_in.data();
+                    }
+                    auto or_it = lw.dn_out_rot.find(static_cast<uint8_t>(dn_fmt));
+                    bool do_or = (or_it == lw.dn_out_rot.end()) ? true : or_it->second;
+                    if (do_or && cblob->ptr("dn", "s_out_bits")) {
+                        dn_s_out.resize(H);
+                        unpack_signs(cblob->ptr("dn", "s_out_bits"), dn_s_out.data(), H);
+                        dn_v.s_out = dn_s_out.data();
+                    }
+                }
+            }
+            cpu_be->packed_gemv(dn_v, mid.data(), dn_outs[k].data());
+        }
+        prof_.io_ms += max_io_ms;
+
+        float sh_gate_logit = 0.0f;
+        for (uint32_t d = 0; d < H; ++d) sh_gate_logit += x[d] * lw.shared_gate_w[d];
+        float sh_sig = sigmoid_f(sh_gate_logit);
+        for (uint32_t d = 0; d < H; ++d) out[d] *= sh_sig;
+        for (uint32_t k = 0; k < K; ++k) {
+            float w = topw[k];
+            for (uint32_t d = 0; d < H; ++d) out[d] += w * dn_outs[k][d];
+        }
+        return;
+    }
+
+    // 3. GPU Batched Stage A (10 independent GEMVs -> 1 GPU submit): shared_gate + shared_up + 8x routed gu
     std::vector<float> sh_g(cfg_.shared_expert_intermediate_size);
     std::vector<float> sh_u(cfg_.shared_expert_intermediate_size);
     std::vector<std::shared_ptr<const ColdExpertBlob>> cold_blobs(K);

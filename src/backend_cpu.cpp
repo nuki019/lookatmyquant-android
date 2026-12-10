@@ -98,8 +98,131 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
         const auto* words = reinterpret_cast<const uint32_t*>(W.codes);
         const float* lut = W.lut;
 
-        if (sched.period == 1u) {
-            // Specialized division-free 4-way unrolled kernel for rtr1, rtr2, rtr3, rtr4, rtr5
+        auto load64_safe = [wpr](const uint32_t* rw, uint32_t wi) -> uint64_t {
+            if (wi + 1u < wpr) {
+                uint64_t v;
+                std::memcpy(&v, rw + wi, sizeof(uint64_t));
+                return v;
+            }
+            return (wi < wpr) ? static_cast<uint64_t>(rw[wi]) : 0ULL;
+        };
+
+        if (sched.period == 1u && sched.bits_per_period == 3u && (cols & 31u) == 0u) {
+            // Ultra-fast specialized RTR3: 3 uint32 words + peek w3 = 32 consecutive columns, ARM NEON vfmaq_f32!
+            const uint32_t n_blk32 = cols >> 5;
+            #pragma omp parallel for schedule(guided) if(rows >= 64)
+            for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
+                const uint32_t* rw = words + static_cast<size_t>(r) * wpr;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                float32x4_t v0 = vdupq_n_f32(0.0f);
+                float32x4_t v1 = vdupq_n_f32(0.0f);
+                for (uint32_t blk = 0; blk < n_blk32; ++blk) {
+                    uint32_t wb = (n_blk32 - 1u - blk) * 3u;
+                    uint32_t c_end = (blk << 5) + 31u;
+                    uint32_t w0 = rw[wb];
+                    uint32_t w1 = rw[wb + 1u];
+                    uint32_t w2 = rw[wb + 2u];
+                    uint32_t w3 = (wb + 3u < wpr) ? rw[wb + 3u] : 0u;
+                    const float* xp = xr + (blk << 5);
+                    float l0[4] = {
+                        lut[((w2 >> 29u) | (w3 << 3u)) & 4095u],
+                        lut[((w2 >> 26u) | (w3 << 6u)) & 4095u],
+                        lut[((w2 >> 23u) | (w3 << 9u)) & 4095u],
+                        lut[(w2 >> 20u) & 4095u]
+                    };
+                    float l1[4] = {
+                        lut[(w2 >> 17u) & 4095u],
+                        lut[(w2 >> 14u) & 4095u],
+                        lut[(w2 >> 11u) & 4095u],
+                        lut[(w2 >> 8u) & 4095u]
+                    };
+                    float l2[4] = {
+                        lut[(w2 >> 5u) & 4095u],
+                        lut[(w2 >> 2u) & 4095u],
+                        lut[((w1 >> 31u) | (w2 << 1u)) & 4095u],
+                        lut[((w1 >> 28u) | (w2 << 4u)) & 4095u]
+                    };
+                    float l3[4] = {
+                        lut[((w1 >> 25u) | (w2 << 7u)) & 4095u],
+                        lut[((w1 >> 22u) | (w2 << 10u)) & 4095u],
+                        lut[(w1 >> 19u) & 4095u],
+                        lut[(w1 >> 16u) & 4095u]
+                    };
+                    float l4[4] = {
+                        lut[(w1 >> 13u) & 4095u],
+                        lut[(w1 >> 10u) & 4095u],
+                        lut[(w1 >> 7u) & 4095u],
+                        lut[(w1 >> 4u) & 4095u]
+                    };
+                    float l5[4] = {
+                        lut[(w1 >> 1u) & 4095u],
+                        lut[((w0 >> 30u) | (w1 << 2u)) & 4095u],
+                        lut[((w0 >> 27u) | (w1 << 5u)) & 4095u],
+                        lut[((w0 >> 24u) | (w1 << 8u)) & 4095u]
+                    };
+                    float l6[4] = {
+                        lut[((w0 >> 21u) | (w1 << 11u)) & 4095u],
+                        lut[(w0 >> 18u) & 4095u],
+                        lut[(w0 >> 15u) & 4095u],
+                        lut[(w0 >> 12u) & 4095u]
+                    };
+                    float l7[4] = {
+                        lut[(w0 >> 9u) & 4095u],
+                        lut[(w0 >> 6u) & 4095u],
+                        lut[(w0 >> 3u) & 4095u],
+                        lut[w0 & 4095u]
+                    };
+                    (void)c_end;
+                    v0 = vfmaq_f32(v0, vld1q_f32(l0), vld1q_f32(xp));
+                    v1 = vfmaq_f32(v1, vld1q_f32(l1), vld1q_f32(xp + 4));
+                    v0 = vfmaq_f32(v0, vld1q_f32(l2), vld1q_f32(xp + 8));
+                    v1 = vfmaq_f32(v1, vld1q_f32(l3), vld1q_f32(xp + 12));
+                    v0 = vfmaq_f32(v0, vld1q_f32(l4), vld1q_f32(xp + 16));
+                    v1 = vfmaq_f32(v1, vld1q_f32(l5), vld1q_f32(xp + 20));
+                    v0 = vfmaq_f32(v0, vld1q_f32(l6), vld1q_f32(xp + 24));
+                    v1 = vfmaq_f32(v1, vld1q_f32(l7), vld1q_f32(xp + 28));
+                }
+                float acc = vaddvq_f32(vaddq_f32(v0, v1));
+#else
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    acc += lut[extract_12b(rw, wpr, (cols - 1u - c) * 3u)] * xr[c];
+                }
+#endif
+                y[r] = acc * row_scale_at(W, static_cast<uint32_t>(r));
+            }
+        } else if (sched.period == 1u && sched.bits_per_period == 2u && (cols & 15u) == 0u) {
+            // Ultra-fast specialized RTR2: 1 uint32 word + peek w1 = 16 consecutive columns, ARM NEON vfmaq_f32!
+            const uint32_t n_blk16 = cols >> 4;
+            #pragma omp parallel for schedule(guided) if(rows >= 64)
+            for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
+                const uint32_t* rw = words + static_cast<size_t>(r) * wpr;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                float32x4_t v0 = vdupq_n_f32(0.0f);
+                float32x4_t v1 = vdupq_n_f32(0.0f);
+                for (uint32_t blk = 0; blk < n_blk16; ++blk) {
+                    uint32_t wb = n_blk16 - 1u - blk;
+                    uint64_t w64 = load64_safe(rw, wb);
+                    const float* xp = xr + (blk << 4);
+                    float l0[4] = {lut[(w64 >> 30) & 4095u], lut[(w64 >> 28) & 4095u], lut[(w64 >> 26) & 4095u], lut[(w64 >> 24) & 4095u]};
+                    float l1[4] = {lut[(w64 >> 22) & 4095u], lut[(w64 >> 20) & 4095u], lut[(w64 >> 18) & 4095u], lut[(w64 >> 16) & 4095u]};
+                    float l2[4] = {lut[(w64 >> 14) & 4095u], lut[(w64 >> 12) & 4095u], lut[(w64 >> 10) & 4095u], lut[(w64 >> 8) & 4095u]};
+                    float l3[4] = {lut[(w64 >> 6) & 4095u],  lut[(w64 >> 4) & 4095u],  lut[(w64 >> 2) & 4095u],  lut[w64 & 4095u]};
+                    v0 = vfmaq_f32(v0, vld1q_f32(l0), vld1q_f32(xp));
+                    v1 = vfmaq_f32(v1, vld1q_f32(l1), vld1q_f32(xp + 4));
+                    v0 = vfmaq_f32(v0, vld1q_f32(l2), vld1q_f32(xp + 8));
+                    v1 = vfmaq_f32(v1, vld1q_f32(l3), vld1q_f32(xp + 12));
+                }
+                float acc = vaddvq_f32(vaddq_f32(v0, v1));
+#else
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < cols; ++c) {
+                    acc += lut[extract_12b(rw, wpr, (cols - 1u - c) * 2u)] * xr[c];
+                }
+#endif
+                y[r] = acc * row_scale_at(W, static_cast<uint32_t>(r));
+            }
+        } else if (sched.period == 1u) {
             const uint32_t bpp = sched.bits_per_period;
             #pragma omp parallel for schedule(guided) if(rows >= 64)
             for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
@@ -121,7 +244,7 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
                 y[r] = acc * row_scale_at(W, static_cast<uint32_t>(r));
             }
         } else if (sched.period == 2u) {
-            // Specialized division-free kernel for rtr1p5, rtr2p5, rtr3p5
+            // Specialized branch-free 64-bit load + ARM NEON kernel for rtr1p5, rtr2p5, rtr3p5
             const uint32_t bpp = sched.bits_per_period;
             const uint32_t off0 = sched.offsets[0];
             const uint32_t off1 = sched.offsets[1];
@@ -129,6 +252,35 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
             #pragma omp parallel for schedule(guided) if(rows >= 64)
             for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
                 const uint32_t* rw = words + static_cast<size_t>(r) * wpr;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                float32x4_t vacc = vdupq_n_f32(0.0f);
+                uint32_t base_bp = (num_p - 1u) * bpp;
+                uint32_t p = 0;
+                for (; p + 2 <= num_p; p += 2) {
+                    uint32_t bpA = base_bp;
+                    uint32_t bpB = base_bp - bpp;
+                    uint32_t wiA = bpA >> 5; uint32_t shA = bpA & 31u;
+                    uint32_t wiB = bpB >> 5; uint32_t shB = bpB & 31u;
+                    uint64_t wA = load64_safe(rw, wiA);
+                    uint64_t wB = (wiB == wiA) ? wA : load64_safe(rw, wiB);
+                    float l[4] = {
+                        lut[(wA >> (shA + off0)) & 4095u],
+                        lut[(wA >> (shA + off1)) & 4095u],
+                        lut[(wB >> (shB + off0)) & 4095u],
+                        lut[(wB >> (shB + off1)) & 4095u]
+                    };
+                    vacc = vfmaq_f32(vacc, vld1q_f32(l), vld1q_f32(xr + (p << 1)));
+                    base_bp -= 2 * bpp;
+                }
+                float acc = vaddvq_f32(vacc);
+                for (; p < num_p; ++p) {
+                    uint32_t c = p << 1;
+                    acc += lut[extract_12b(rw, wpr, base_bp + off0)] * xr[c]
+                         + lut[extract_12b(rw, wpr, base_bp + off1)] * xr[c + 1];
+                    base_bp -= bpp;
+                }
+                y[r] = acc * row_scale_at(W, static_cast<uint32_t>(r));
+#else
                 float a0 = 0.0f, a1 = 0.0f;
                 uint32_t base_bp = (num_p - 1u) * bpp;
                 for (uint32_t p = 0; p < num_p; ++p) {
@@ -138,15 +290,34 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
                     base_bp -= bpp;
                 }
                 y[r] = (a0 + a1) * row_scale_at(W, static_cast<uint32_t>(r));
+#endif
             }
         } else {
-            // Period 4 (rtr2p25, rtr2p75) — division-free 4-column unroll
+            // Period 4 (rtr2p25, rtr2p75) — single 64-bit load + ARM NEON 4-col FMA
             const uint32_t bpp = sched.bits_per_period;
             const uint32_t o0 = sched.offsets[0], o1 = sched.offsets[1], o2 = sched.offsets[2], o3 = sched.offsets[3];
             const uint32_t num_p = cols >> 2;
             #pragma omp parallel for schedule(guided) if(rows >= 64)
             for (int64_t r = 0; r < static_cast<int64_t>(rows); ++r) {
                 const uint32_t* rw = words + static_cast<size_t>(r) * wpr;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                float32x4_t vacc = vdupq_n_f32(0.0f);
+                uint32_t base_bp = (num_p - 1u) * bpp;
+                for (uint32_t p = 0; p < num_p; ++p) {
+                    uint32_t wi = base_bp >> 5;
+                    uint32_t sh = base_bp & 31u;
+                    uint64_t w64 = load64_safe(rw, wi);
+                    float l[4] = {
+                        lut[(w64 >> (sh + o0)) & 4095u],
+                        lut[(w64 >> (sh + o1)) & 4095u],
+                        lut[(w64 >> (sh + o2)) & 4095u],
+                        lut[(w64 >> (sh + o3)) & 4095u]
+                    };
+                    vacc = vfmaq_f32(vacc, vld1q_f32(l), vld1q_f32(xr + (p << 2)));
+                    base_bp -= bpp;
+                }
+                y[r] = vaddvq_f32(vacc) * row_scale_at(W, static_cast<uint32_t>(r));
+#else
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 uint32_t base_bp = (num_p - 1u) * bpp;
                 for (uint32_t p = 0; p < num_p; ++p) {
@@ -158,6 +329,7 @@ void CpuNeonBackend::fused_gemv_raw(const PackedMatrixView& W, const float* xr, 
                     base_bp -= bpp;
                 }
                 y[r] = ((a0 + a1) + (a2 + a3)) * row_scale_at(W, static_cast<uint32_t>(r));
+#endif
             }
         }
         return;

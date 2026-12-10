@@ -163,9 +163,17 @@ int main(int argc, char** argv) {
             double decode_tps  = generated / std::max(decode_ms / 1000.0, 1e-6);
             double cold_mb = static_cast<double>(model.cold_store().bytes_read_total()) / (1024.0 * 1024.0);
             double ple_mb  = static_cast<double>(model.ple_reader().bytes_read_total()) / (1024.0 * 1024.0);
+            const auto& pr = model.profile();
+            double nt = static_cast<double>(std::max<uint64_t>(pr.tokens, 1));
             std::cerr << "\n=== Stats ===\n"
                       << "Prefill: " << prompt_ids.size() << " tok in " << prefill_ms << " ms (" << prefill_tps << " tok/s)\n"
                       << "Decode : " << generated << " tok in " << decode_ms << " ms (" << decode_tps << " tok/s)\n"
+                      << "Stages (ms/tok): HC=" << (pr.hc_ms / nt)
+                      << " GDN=" << (pr.gdn_ms / nt)
+                      << " QSA=" << (pr.qsa_ms / nt)
+                      << " MoE=" << (pr.moe_ms / nt)
+                      << " (IO=" << (pr.io_ms / nt) << ")"
+                      << " Hd=" << (pr.head_ms / nt) << "\n"
                       << "Cold Flash I/O: " << cold_mb << " MB (hits=" << model.cold_store().cache_hits()
                       << ", misses=" << model.cold_store().cache_misses() << ")\n"
                       << "PLE N-gram I/O: " << ple_mb << " MB\n";

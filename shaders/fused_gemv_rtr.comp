@@ -1,10 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Adreno 825 / Vulkan 1.1 optimized RTR GEMV:
-// - 64 threads/workgroup, 4 output rows/workgroup (x[] loaded ONCE and reused 4x)
-// - Division-free period 1, 2, and 4 fast paths
-// - Zero-barrier subgroupAdd reduction on Adreno wave64/128 (1-barrier fallback on wave32/16)
+// Ultra-low-register Vulkan 1.1 RTR GEMV (1 row/WG, 64 threads/WG = full Mali-G925 & Adreno 825 occupancy!)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer CodesBuf  { uint codes[]; };
@@ -25,116 +22,154 @@ layout(push_constant) uniform Push {
     uint off3;
 } pc;
 
-shared float sred[4][8];
+shared float sred[8];
 
 uint extract_state(uint row_base, uint bp, uint wpr) {
     uint wi = bp >> 5u;
     uint sh = bp & 31u;
-    uint lo = (wi < wpr) ? codes[row_base + wi] : 0u;
+    uint lo = codes[row_base + wi];
     uint hi = (wi + 1u < wpr) ? codes[row_base + wi + 1u] : 0u;
-    uint val = (sh == 0u) ? lo : ((lo >> sh) | (hi << (32u - sh)));
-    return val & 4095u;
+    return ((lo >> sh) | ((hi << (31u - sh)) << 1u)) & 4095u;
 }
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint row0 = gl_WorkGroupID.x * 4u;
-    if (row0 >= pc.rows) return;
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
 
-    uint last_r = pc.rows - 1u;
-    uint r0 = row0;
-    uint r1 = min(row0 + 1u, last_r);
-    uint r2 = min(row0 + 2u, last_r);
-    uint r3 = min(row0 + 3u, last_r);
+    uint rb = row * pc.wpr;
+    float acc = 0.0;
+    uint bpp = pc.bits_per_period;
 
-    uint b0 = r0 * pc.wpr;
-    uint b1 = r1 * pc.wpr;
-    uint b2 = r2 * pc.wpr;
-    uint b3 = r3 * pc.wpr;
+    if (pc.period == 1u && bpp == 3u) {
+        uint n_blk32 = pc.cols >> 5u;
+        for (uint blk = lane; blk < n_blk32; blk += 64u) {
+            uint wb = (n_blk32 - 1u - blk) * 3u;
+            uint c_end = (blk << 5u) + 31u;
+            uint w0 = codes[rb + wb];
+            uint w1 = codes[rb + wb + 1u];
+            uint w2 = codes[rb + wb + 2u];
+            uint w3 = (wb + 3u < pc.wpr) ? codes[rb + wb + 3u] : 0u;
 
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
-
-    if (pc.period == 1u) {
-        uint bpp = pc.bits_per_period;
+            acc += lut[w0 & 4095u] * x[c_end]
+                 + lut[(w0 >> 3u) & 4095u] * x[c_end - 1u]
+                 + lut[(w0 >> 6u) & 4095u] * x[c_end - 2u]
+                 + lut[(w0 >> 9u) & 4095u] * x[c_end - 3u]
+                 + lut[(w0 >> 12u) & 4095u] * x[c_end - 4u]
+                 + lut[(w0 >> 15u) & 4095u] * x[c_end - 5u]
+                 + lut[(w0 >> 18u) & 4095u] * x[c_end - 6u]
+                 + lut[((w0 >> 21u) | (w1 << 11u)) & 4095u] * x[c_end - 7u]
+                 + lut[((w0 >> 24u) | (w1 << 8u)) & 4095u] * x[c_end - 8u]
+                 + lut[((w0 >> 27u) | (w1 << 5u)) & 4095u] * x[c_end - 9u]
+                 + lut[((w0 >> 30u) | (w1 << 2u)) & 4095u] * x[c_end - 10u]
+                 + lut[(w1 >> 1u) & 4095u] * x[c_end - 11u]
+                 + lut[(w1 >> 4u) & 4095u] * x[c_end - 12u]
+                 + lut[(w1 >> 7u) & 4095u] * x[c_end - 13u]
+                 + lut[(w1 >> 10u) & 4095u] * x[c_end - 14u]
+                 + lut[(w1 >> 13u) & 4095u] * x[c_end - 15u]
+                 + lut[(w1 >> 16u) & 4095u] * x[c_end - 16u]
+                 + lut[(w1 >> 19u) & 4095u] * x[c_end - 17u]
+                 + lut[((w1 >> 22u) | (w2 << 10u)) & 4095u] * x[c_end - 18u]
+                 + lut[((w1 >> 25u) | (w2 << 7u)) & 4095u] * x[c_end - 19u]
+                 + lut[((w1 >> 28u) | (w2 << 4u)) & 4095u] * x[c_end - 20u]
+                 + lut[((w1 >> 31u) | (w2 << 1u)) & 4095u] * x[c_end - 21u]
+                 + lut[(w2 >> 2u) & 4095u] * x[c_end - 22u]
+                 + lut[(w2 >> 5u) & 4095u] * x[c_end - 23u]
+                 + lut[(w2 >> 8u) & 4095u] * x[c_end - 24u]
+                 + lut[(w2 >> 11u) & 4095u] * x[c_end - 25u]
+                 + lut[(w2 >> 14u) & 4095u] * x[c_end - 26u]
+                 + lut[(w2 >> 17u) & 4095u] * x[c_end - 27u]
+                 + lut[(w2 >> 20u) & 4095u] * x[c_end - 28u]
+                 + lut[((w2 >> 23u) | (w3 << 9u)) & 4095u] * x[c_end - 29u]
+                 + lut[((w2 >> 26u) | (w3 << 6u)) & 4095u] * x[c_end - 30u]
+                 + lut[((w2 >> 29u) | (w3 << 3u)) & 4095u] * x[c_end - 31u];
+        }
+    } else if (pc.period == 1u && bpp == 2u) {
+        // Specialized RTR2: 1 word + peek w1 = 16 consecutive columns!
+        uint n_blk16 = pc.cols >> 4u;
+        for (uint blk = lane; blk < n_blk16; blk += 64u) {
+            uint wb = n_blk16 - 1u - blk;
+            uint c_end = (blk << 4u) + 15u;
+            uint w0 = codes[rb + wb];
+            uint w1 = (wb + 1u < pc.wpr) ? codes[rb + wb + 1u] : 0u;
+            acc += lut[w0 & 4095u] * x[c_end]
+                 + lut[(w0 >> 2u) & 4095u] * x[c_end - 1u]
+                 + lut[(w0 >> 4u) & 4095u] * x[c_end - 2u]
+                 + lut[(w0 >> 6u) & 4095u] * x[c_end - 3u]
+                 + lut[(w0 >> 8u) & 4095u] * x[c_end - 4u]
+                 + lut[(w0 >> 10u) & 4095u] * x[c_end - 5u]
+                 + lut[(w0 >> 12u) & 4095u] * x[c_end - 6u]
+                 + lut[(w0 >> 14u) & 4095u] * x[c_end - 7u]
+                 + lut[(w0 >> 16u) & 4095u] * x[c_end - 8u]
+                 + lut[(w0 >> 18u) & 4095u] * x[c_end - 9u]
+                 + lut[(w0 >> 20u) & 4095u] * x[c_end - 10u]
+                 + lut[((w0 >> 22u) | (w1 << 10u)) & 4095u] * x[c_end - 11u]
+                 + lut[((w0 >> 24u) | (w1 << 8u)) & 4095u] * x[c_end - 12u]
+                 + lut[((w0 >> 26u) | (w1 << 6u)) & 4095u] * x[c_end - 13u]
+                 + lut[((w0 >> 28u) | (w1 << 4u)) & 4095u] * x[c_end - 14u]
+                 + lut[((w0 >> 30u) | (w1 << 2u)) & 4095u] * x[c_end - 15u];
+        }
+    } else if (pc.period == 1u) {
         uint last_col = pc.cols - 1u;
         for (uint c = lane; c < pc.cols; c += 64u) {
-            float xv = x[c];
             uint bp = (last_col - c) * bpp;
-            acc0 += lut[extract_state(b0, bp, pc.wpr)] * xv;
-            acc1 += lut[extract_state(b1, bp, pc.wpr)] * xv;
-            acc2 += lut[extract_state(b2, bp, pc.wpr)] * xv;
-            acc3 += lut[extract_state(b3, bp, pc.wpr)] * xv;
+            acc += lut[extract_state(rb, bp, pc.wpr)] * x[c];
         }
     } else if (pc.period == 2u) {
-        uint bpp = pc.bits_per_period;
+        // Word-cached period=2 (rtr1p5, rtr2p5, rtr3p5): 1 window load covers BOTH offsets!
         uint num_periods = pc.cols >> 1u;
         for (uint p = lane; p < num_periods; p += 64u) {
             uint base_bp = (num_periods - 1u - p) * bpp;
             uint c0 = p << 1u;
-            float x0 = x[c0];
-            float x1 = x[c0 + 1u];
-            uint bp0 = base_bp + pc.off0;
-            uint bp1 = base_bp + pc.off1;
-            acc0 += lut[extract_state(b0, bp0, pc.wpr)] * x0 + lut[extract_state(b0, bp1, pc.wpr)] * x1;
-            acc1 += lut[extract_state(b1, bp0, pc.wpr)] * x0 + lut[extract_state(b1, bp1, pc.wpr)] * x1;
-            acc2 += lut[extract_state(b2, bp0, pc.wpr)] * x0 + lut[extract_state(b2, bp1, pc.wpr)] * x1;
-            acc3 += lut[extract_state(b3, bp0, pc.wpr)] * x0 + lut[extract_state(b3, bp1, pc.wpr)] * x1;
+            uint wi = base_bp >> 5u;
+            uint sh0 = (base_bp + pc.off0) - (wi << 5u);
+            uint sh1 = (base_bp + pc.off1) - (wi << 5u);
+            uint w0 = codes[rb + wi];
+            uint w1 = (wi + 1u < pc.wpr) ? codes[rb + wi + 1u] : 0u;
+            uint w2 = (wi + 2u < pc.wpr) ? codes[rb + wi + 2u] : 0u;
+            uint s0 = (sh0 < 32u) ? (((w0 >> sh0) | ((w1 << (31u - sh0)) << 1u)) & 4095u)
+                                  : (((w1 >> (sh0 - 32u)) | ((w2 << (63u - sh0)) << 1u)) & 4095u);
+            uint s1 = (sh1 < 32u) ? (((w0 >> sh1) | ((w1 << (31u - sh1)) << 1u)) & 4095u)
+                                  : (((w1 >> (sh1 - 32u)) | ((w2 << (63u - sh1)) << 1u)) & 4095u);
+            acc += lut[s0] * x[c0] + lut[s1] * x[c0 + 1u];
         }
     } else {
-        // Period 4 (rtr2p25, rtr2p75) — division-free 4-column unroll
-        uint bpp = pc.bits_per_period;
+        // Word-cached period=4 (rtr2p25, rtr2p75): 1 window load covers ALL 4 offsets!
         uint num_periods = pc.cols >> 2u;
         for (uint p = lane; p < num_periods; p += 64u) {
             uint base_bp = (num_periods - 1u - p) * bpp;
             uint c0 = p << 2u;
-            float x0 = x[c0], x1 = x[c0 + 1u], x2 = x[c0 + 2u], x3 = x[c0 + 3u];
-            uint bp0 = base_bp + pc.off0;
-            uint bp1 = base_bp + pc.off1;
-            uint bp2 = base_bp + pc.off2;
-            uint bp3 = base_bp + pc.off3;
-            acc0 += lut[extract_state(b0, bp0, pc.wpr)] * x0 + lut[extract_state(b0, bp1, pc.wpr)] * x1
-                  + lut[extract_state(b0, bp2, pc.wpr)] * x2 + lut[extract_state(b0, bp3, pc.wpr)] * x3;
-            acc1 += lut[extract_state(b1, bp0, pc.wpr)] * x0 + lut[extract_state(b1, bp1, pc.wpr)] * x1
-                  + lut[extract_state(b1, bp2, pc.wpr)] * x2 + lut[extract_state(b1, bp3, pc.wpr)] * x3;
-            acc2 += lut[extract_state(b2, bp0, pc.wpr)] * x0 + lut[extract_state(b2, bp1, pc.wpr)] * x1
-                  + lut[extract_state(b2, bp2, pc.wpr)] * x2 + lut[extract_state(b2, bp3, pc.wpr)] * x3;
-            acc3 += lut[extract_state(b3, bp0, pc.wpr)] * x0 + lut[extract_state(b3, bp1, pc.wpr)] * x1
-                  + lut[extract_state(b3, bp2, pc.wpr)] * x2 + lut[extract_state(b3, bp3, pc.wpr)] * x3;
+            uint wi = base_bp >> 5u;
+            uint w0 = codes[rb + wi];
+            uint w1 = (wi + 1u < pc.wpr) ? codes[rb + wi + 1u] : 0u;
+            uint w2 = (wi + 2u < pc.wpr) ? codes[rb + wi + 2u] : 0u;
+            uint sh0 = (base_bp + pc.off0) - (wi << 5u);
+            uint sh1 = (base_bp + pc.off1) - (wi << 5u);
+            uint sh2 = (base_bp + pc.off2) - (wi << 5u);
+            uint sh3 = (base_bp + pc.off3) - (wi << 5u);
+            uint s0 = (sh0 < 32u) ? (((w0 >> sh0) | ((w1 << (31u - sh0)) << 1u)) & 4095u)
+                                  : (((w1 >> (sh0 - 32u)) | ((w2 << (63u - sh0)) << 1u)) & 4095u);
+            uint s1 = (sh1 < 32u) ? (((w0 >> sh1) | ((w1 << (31u - sh1)) << 1u)) & 4095u)
+                                  : (((w1 >> (sh1 - 32u)) | ((w2 << (63u - sh1)) << 1u)) & 4095u);
+            uint s2 = (sh2 < 32u) ? (((w0 >> sh2) | ((w1 << (31u - sh2)) << 1u)) & 4095u)
+                                  : (((w1 >> (sh2 - 32u)) | ((w2 << (63u - sh2)) << 1u)) & 4095u);
+            uint s3 = (sh3 < 32u) ? (((w0 >> sh3) | ((w1 << (31u - sh3)) << 1u)) & 4095u)
+                                  : (((w1 >> (sh3 - 32u)) | ((w2 << (63u - sh3)) << 1u)) & 4095u);
+            acc += lut[s0] * x[c0] + lut[s1] * x[c0 + 1u]
+                 + lut[s2] * x[c0 + 2u] + lut[s3] * x[c0 + 3u];
         }
     }
 
-    acc0 = subgroupAdd(acc0);
-    acc1 = subgroupAdd(acc1);
-    acc2 = subgroupAdd(acc2);
-    acc3 = subgroupAdd(acc3);
-
+    acc = subgroupAdd(acc);
     if (gl_NumSubgroups == 1u) {
-        if (lane == 0u) {
-            y[r0] = acc0 * scales[r0];
-            if (row0 + 1u < pc.rows) y[row0 + 1u] = acc1 * scales[row0 + 1u];
-            if (row0 + 2u < pc.rows) y[row0 + 2u] = acc2 * scales[row0 + 2u];
-            if (row0 + 3u < pc.rows) y[row0 + 3u] = acc3 * scales[row0 + 3u];
-        }
+        if (lane == 0u) y[row] = acc * scales[row];
     } else {
-        if (gl_SubgroupInvocationID == 0u) {
-            sred[0][gl_SubgroupID] = acc0;
-            sred[1][gl_SubgroupID] = acc1;
-            sred[2][gl_SubgroupID] = acc2;
-            sred[3][gl_SubgroupID] = acc3;
-        }
+        if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = acc;
         barrier();
         if (lane == 0u) {
-            float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
-            for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-                t0 += sred[0][s];
-                t1 += sred[1][s];
-                t2 += sred[2][s];
-                t3 += sred[3][s];
-            }
-            y[r0] = t0 * scales[r0];
-            if (row0 + 1u < pc.rows) y[row0 + 1u] = t1 * scales[row0 + 1u];
-            if (row0 + 2u < pc.rows) y[row0 + 2u] = t2 * scales[row0 + 2u];
-            if (row0 + 3u < pc.rows) y[row0 + 3u] = t3 * scales[row0 + 3u];
+            float tot = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += sred[s];
+            y[row] = tot * scales[row];
         }
     }
 }

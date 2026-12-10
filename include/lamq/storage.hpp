@@ -29,22 +29,26 @@ struct ColdExpertEntry {
     QuantFmt gu_fmt = QuantFmt::UNKNOWN;
     QuantFmt dn_fmt = QuantFmt::UNKNOWN;
     std::vector<ColdExpertPart> parts;
+    std::unordered_map<std::string, ColdExpertPart> part_map; // prebuilt once at load time
 };
 
 struct ColdExpertBlob {
     QuantFmt gu_fmt = QuantFmt::UNKNOWN;
     QuantFmt dn_fmt = QuantFmt::UNKNOWN;
-    std::vector<uint8_t> raw;
-    std::unordered_map<std::string, ColdExpertPart> part_map; // key = side + "." + name
+    const ColdExpertEntry* entry = nullptr;
+    std::unique_ptr<uint8_t[]> raw;
+    size_t raw_size = 0;
 
     const uint8_t* ptr(const std::string& side, const std::string& name) const {
-        auto it = part_map.find(side + "." + name);
-        if (it == part_map.end()) return nullptr;
-        return raw.data() + it->second.offset_in_blob;
+        if (!entry) return nullptr;
+        auto it = entry->part_map.find(side + "." + name);
+        if (it == entry->part_map.end()) return nullptr;
+        return raw.get() + it->second.offset_in_blob;
     }
     const ColdExpertPart* part(const std::string& side, const std::string& name) const {
-        auto it = part_map.find(side + "." + name);
-        return it == part_map.end() ? nullptr : &it->second;
+        if (!entry) return nullptr;
+        auto it = entry->part_map.find(side + "." + name);
+        return it == entry->part_map.end() ? nullptr : &it->second;
     }
 };
 

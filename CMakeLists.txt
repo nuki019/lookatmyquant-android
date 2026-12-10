@@ -119,11 +119,13 @@ else()
     target_compile_definitions(lamq_core PUBLIC LAMQ_HAS_VULKAN=0)
 endif()
 
-# --- CLI Executable (desktop / Termux) ---
-if(NOT ANDROID)
+# --- CLI Executable (desktop / Termux / optional Android ADB CLI) ---
+option(LAMQ_BUILD_ANDROID_CLI "Build CLI binary for Android ADB benchmarking" OFF)
+if(NOT ANDROID OR LAMQ_BUILD_ANDROID_CLI)
     add_executable(lamq-android src/main.cpp)
     target_link_libraries(lamq-android PRIVATE lamq_core)
-else()
+endif()
+if(ANDROID)
     # --- Android APK JNI Shared Library ---
     add_library(lamq_jni SHARED src/jni_bridge.cpp)
     target_link_libraries(lamq_jni PRIVATE lamq_core log android)

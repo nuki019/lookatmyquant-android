@@ -1,6 +1,7 @@
 #include "lamq/backend.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -218,9 +219,23 @@ struct VulkanBackend::Impl {
     uint32_t dispatches_in_batch = 0;
     std::vector<PendingReadback> pending;
 
+    // Internal micro-profiler counters
+    uint64_t prof_submits = 0;
+    uint64_t prof_dispatches = 0;
+    double prof_wait_ms = 0.0;
+    double prof_readback_ms = 0.0;
+    double prof_transient_ms = 0.0;
+
     ~Impl() { cleanup(); }
 
     void cleanup() {
+        if (prof_submits > 0 && std::getenv("LAMQ_VK_PROF")) {
+            std::cerr << "[VulkanProf] submits=" << prof_submits
+                      << " dispatches=" << prof_dispatches
+                      << " wait_ms=" << prof_wait_ms
+                      << " readback_ms=" << prof_readback_ms
+                      << " transient_ms=" << prof_transient_ms << "\n";
+        }
         if (device) {
             vkDeviceWaitIdle(device);
             for (auto& [_, e] : buf_cache) e.buf.destroy(device);
@@ -582,18 +597,23 @@ struct VulkanBackend::Impl {
             pending.clear();
             return;
         }
+        auto tw0 = std::chrono::steady_clock::now();
         vkEndCommandBuffer(cmd_buf);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd_buf;
         vkQueueSubmit(queue, 1, &si, fence);
         vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+        auto tw1 = std::chrono::steady_clock::now();
+        prof_submits += 1;
+        prof_dispatches += dispatches_in_batch;
+        prof_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
         cmd_recording = false;
         dispatches_in_batch = 0;
 
         const uint8_t* base = static_cast<const uint8_t*>(buf_arena.mapped);
         const int64_t np = static_cast<int64_t>(pending.size());
-        #pragma omp parallel for schedule(static) if(np >= 8)
+        #pragma omp parallel for schedule(guided) if(np >= 4)
         for (int64_t i = 0; i < np; ++i) {
             const auto& pr = pending[static_cast<size_t>(i)];
             std::memcpy(pr.y_dst, base + pr.y_off, pr.rows * sizeof(float));
@@ -613,6 +633,8 @@ struct VulkanBackend::Impl {
                 for (uint32_t r = 0; r < pr.rows; ++r) pr.y_dst[r] += delta[r];
             }
         }
+        auto tw2 = std::chrono::steady_clock::now();
+        prof_readback_ms += std::chrono::duration<double, std::milli>(tw2 - tw1).count();
         pending.clear();
         arena_cursor = 0;
         transient_cursor = 0;
@@ -814,9 +836,11 @@ void VulkanBackend::flush_batch() {
 }
 
 void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float* y) {
-    // Route wide matrices (both hot and cold experts) onto Adreno/Mali GPU;
-    // keep narrow matrices (e.g. HC 256x8192 / 8192x256) on ARM NEON CPU to eliminate 160 KGSL submits/token!
-    if (!ready_ || W.rows < 512 || W.cols < 512 || static_cast<uint64_t>(W.rows) * W.cols < 262144ULL) {
+    // Route large batched matrices onto GPU; keep narrow matrices (HC) and solo unbatched
+    // medium matrices (gdn_out_proj / qsa_o_proj) on ARM NEON CPU to eliminate 200+ mobile GPU submits/token!
+    const uint64_t elems = static_cast<uint64_t>(W.rows) * W.cols;
+    if (!ready_ || W.rows < 512 || W.cols < 512 || elems < 262144ULL ||
+        (!impl_->in_batch && elems < 16ULL * 1024 * 1024)) {
         cpu_fallback_.packed_gemv(W, x, y);
         return;
     }
@@ -954,7 +978,7 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
 
     uint32_t dyn_offs[2] = {x_off, y_off};
 
-    uint32_t groups_x = (is_rtr_fmt(W.fmt) || is_lm_fmt(W.fmt)) ? ((W.rows + 3u) / 4u) : W.rows;
+    uint32_t groups_x = is_lm_fmt(W.fmt) ? ((W.rows + 3u) / 4u) : W.rows;
     vkCmdBindPipeline(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(impl_->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_layout,
                             0, 1, &ds, 2, dyn_offs);
@@ -1016,6 +1040,11 @@ std::unique_ptr<IComputeBackend> create_backend(const std::string& mode, const s
     if (mode == "vulkan" || mode == "auto") {
         auto vk = std::make_unique<VulkanBackend>();
         if (vk->init(shader_dir)) {
+            // In "auto" mode, Mali/Immortalis GPUs have high per-submit fence latency (~5-7ms)
+            // making 4-core ARM NEON big-core CPU 2x+ faster; keep Adreno & desktop GPUs on Vulkan.
+            if (mode == "auto" && std::string(vk->name()).find("Mali") != std::string::npos) {
+                return std::make_unique<CpuNeonBackend>();
+            }
             return vk;
         }
         if (mode == "vulkan") {
