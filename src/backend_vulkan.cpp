@@ -182,8 +182,10 @@ struct VulkanBackend::Impl {
     VkPipeline pipe_lm    = VK_NULL_HANDLE;
     VkPipeline pipe_nvfp4 = VK_NULL_HANDLE;
     VkPipeline pipe_fp16  = VK_NULL_HANDLE;
-    VkPipeline pipe_q4_0  = VK_NULL_HANDLE;
-    VkPipeline pipe_fwht  = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0      = VK_NULL_HANDLE;
+    VkPipeline pipe_q4_0_dp4a = VK_NULL_HANDLE;
+    VkPipeline pipe_fwht      = VK_NULL_HANDLE;
+    bool has_dp4a = false;
 
     // Persistent device-resident LRU cache (2.4 GB avoids thrashing across 40 layers;
     // madvise(MADV_DONTNEED) reclaims duplicate mmap pages on Android so total RAM stays ~3.5 GB)
@@ -255,8 +257,9 @@ struct VulkanBackend::Impl {
             if (pipe_lm)     vkDestroyPipeline(device, pipe_lm, nullptr);
             if (pipe_nvfp4)  vkDestroyPipeline(device, pipe_nvfp4, nullptr);
             if (pipe_fp16)   vkDestroyPipeline(device, pipe_fp16, nullptr);
-            if (pipe_q4_0)   vkDestroyPipeline(device, pipe_q4_0, nullptr);
-            if (pipe_fwht)   vkDestroyPipeline(device, pipe_fwht, nullptr);
+            if (pipe_q4_0)      vkDestroyPipeline(device, pipe_q4_0, nullptr);
+            if (pipe_q4_0_dp4a) vkDestroyPipeline(device, pipe_q4_0_dp4a, nullptr);
+            if (pipe_fwht)      vkDestroyPipeline(device, pipe_fwht, nullptr);
             if (ds_pool)     vkDestroyDescriptorPool(device, ds_pool, nullptr);
             if (pipe_layout) vkDestroyPipelineLayout(device, pipe_layout, nullptr);
             if (ds_layout)   vkDestroyDescriptorSetLayout(device, ds_layout, nullptr);
@@ -651,12 +654,15 @@ bool VulkanBackend::init(const std::string& shader_dir) {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "lamq-android";
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = VK_API_VERSION_1_3;
 
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
-    if (vkCreateInstance(&ici, nullptr, &impl_->instance) != VK_SUCCESS) return false;
+    if (vkCreateInstance(&ici, nullptr, &impl_->instance) != VK_SUCCESS) {
+        app.apiVersion = VK_API_VERSION_1_1;
+        if (vkCreateInstance(&ici, nullptr, &impl_->instance) != VK_SUCCESS) return false;
+    }
 
     uint32_t dev_count = 0;
     vkEnumeratePhysicalDevices(impl_->instance, &dev_count, nullptr);
@@ -709,7 +715,37 @@ bool VulkanBackend::init(const std::string& shader_dir) {
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    if (vkCreateDevice(impl_->phys, &dci, nullptr, &impl_->device) != VK_SUCCESS) return false;
+
+    // Enable VK_KHR_shader_integer_dot_product (hardware DP4A for Q4_0 x Q8_0 on Vulkan 1.3 mobile GPUs!)
+    uint32_t ext_cnt = 0;
+    vkEnumerateDeviceExtensionProperties(impl_->phys, nullptr, &ext_cnt, nullptr);
+    std::vector<VkExtensionProperties> exts(ext_cnt);
+    vkEnumerateDeviceExtensionProperties(impl_->phys, nullptr, &ext_cnt, exts.data());
+    bool has_dp4a_ext = false;
+    for (const auto& e : exts) {
+        if (std::strcmp(e.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) {
+            has_dp4a_ext = true;
+            break;
+        }
+    }
+    VkPhysicalDeviceProperties dev_props{};
+    vkGetPhysicalDeviceProperties(impl_->phys, &dev_props);
+    const char* dev_exts[1] = { VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME };
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dp4a_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+    if (has_dp4a_ext && dev_props.apiVersion >= VK_API_VERSION_1_3) {
+        dp4a_feat.shaderIntegerDotProduct = VK_TRUE;
+        dci.pNext = &dp4a_feat;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = dev_exts;
+        impl_->has_dp4a = true;
+    }
+    if (vkCreateDevice(impl_->phys, &dci, nullptr, &impl_->device) != VK_SUCCESS) {
+        impl_->has_dp4a = false;
+        dci.pNext = nullptr;
+        dci.enabledExtensionCount = 0;
+        dci.ppEnabledExtensionNames = nullptr;
+        if (vkCreateDevice(impl_->phys, &dci, nullptr, &impl_->device) != VK_SUCCESS) return false;
+    }
     vkGetDeviceQueue(impl_->device, impl_->queue_family, 0, &impl_->queue);
 
     VkCommandPoolCreateInfo cpci{};
@@ -802,8 +838,11 @@ bool VulkanBackend::init(const std::string& shader_dir) {
     impl_->pipe_nvfp4 = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_nvfp4.comp.spv");
     impl_->pipe_fp16  = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_fp16.comp.spv");
     impl_->pipe_q4_0  = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_q4_0.comp.spv");
+    if (impl_->has_dp4a) {
+        impl_->pipe_q4_0_dp4a = impl_->create_compute_pipeline(shader_dir + "/fused_gemv_q4_0_dp4a.comp.spv");
+    }
     impl_->pipe_fwht  = impl_->create_compute_pipeline(shader_dir + "/fwht_rht.comp.spv", impl_->fwht_pipe_layout);
-    if (!impl_->pipe_rtr && !impl_->pipe_lm && !impl_->pipe_nvfp4 && !impl_->pipe_fp16 && !impl_->pipe_q4_0) return false;
+    if (!impl_->pipe_rtr && !impl_->pipe_lm && !impl_->pipe_nvfp4 && !impl_->pipe_fp16 && !impl_->pipe_q4_0 && !impl_->pipe_q4_0_dp4a) return false;
 
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_arena, Impl::ARENA_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_transient, Impl::TRANSIENT_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -812,7 +851,7 @@ bool VulkanBackend::init(const std::string& shader_dir) {
     create_host_buffer(impl_->device, impl_->phys, impl_->buf_dummy, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
     ready_ = true;
-    name_str_ = "Vulkan 1.1 Compute [Batched + Cached VRAM] (" + device_name_ + ")";
+    name_str_ = std::string("Vulkan ") + (impl_->pipe_q4_0_dp4a ? "1.3 DP4A" : "1.1") + " Compute [Batched + Cached VRAM] (" + device_name_ + ")";
     return true;
 }
 
@@ -883,7 +922,21 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
                 xr_src = xr_tmp.data();
             }
         }
-        std::memcpy(static_cast<uint8_t*>(impl_->buf_arena.mapped) + x_off, xr_src, W.cols * sizeof(float));
+        if (W.fmt == QuantFmt::Q4_0 && impl_->pipe_q4_0_dp4a) {
+            thread_local Q8Vec qx;
+            CpuNeonBackend::quantize_q8_0(xr_src, W.cols, qx);
+            const uint32_t nb = W.cols / 32;
+            struct GpuQ8Block { int8_t q[32]; float scale; int32_t sum8; uint32_t p0, p1; };
+            auto* dst = reinterpret_cast<GpuQ8Block*>(static_cast<uint8_t*>(impl_->buf_arena.mapped) + x_off);
+            for (uint32_t b = 0; b < nb; ++b) {
+                std::memcpy(dst[b].q, qx.q.data() + static_cast<size_t>(b) * 32, 32);
+                dst[b].scale = qx.s[b];
+                dst[b].sum8  = qx.sum8[b];
+                dst[b].p0 = 0; dst[b].p1 = 0;
+            }
+        } else {
+            std::memcpy(static_cast<uint8_t*>(impl_->buf_arena.mapped) + x_off, xr_src, W.cols * sizeof(float));
+        }
     }
 
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -958,7 +1011,7 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
         struct { uint32_t rows, cols; float outer; uint32_t pad; } pc{W.rows, W.cols, W.outer, 0};
         std::memcpy(push_buf, &pc, sizeof(pc));
         push_sz = sizeof(pc);
-    } else if (W.fmt == QuantFmt::Q4_0 && impl_->pipe_q4_0) {
+    } else if (W.fmt == QuantFmt::Q4_0 && (impl_->pipe_q4_0_dp4a || impl_->pipe_q4_0)) {
         size_t codes_sz = static_cast<size_t>(W.rows) * (W.cols / 2);
         size_t sc_sz    = static_cast<size_t>(W.rows) * (W.cols / 32) * sizeof(uint16_t);
         if (W.is_transient) {
@@ -971,7 +1024,7 @@ void VulkanBackend::packed_gemv(const PackedMatrixView& W, const float* x, float
             VkBuffer b1 = impl_->get_or_upload_cached(W.scales_f16, sc_sz, false);
             ds = impl_->get_or_create_ds(b0, b1, impl_->buf_dummy.buffer);
         }
-        pipe = impl_->pipe_q4_0;
+        pipe = impl_->pipe_q4_0_dp4a ? impl_->pipe_q4_0_dp4a : impl_->pipe_q4_0;
         uint32_t pc[4] = {W.rows, W.cols, 0u, 0u};
         std::memcpy(push_buf, pc, sizeof(pc));
         push_sz = sizeof(pc);

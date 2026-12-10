@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
         else if (arg == "--shader-dir")  opts.shader_dir = next();
         else if (arg == "--max-tokens")  max_tokens = std::stoi(next());
         else if (arg == "--max-context") opts.max_context = static_cast<uint32_t>(std::stoul(next()));
+        else if (arg == "--top-k")       opts.top_k_override = static_cast<uint32_t>(std::stoul(next()));
         else if (arg == "--lru-mb")      opts.cold_lru_mb = static_cast<size_t>(std::stoull(next()));
         else if (arg == "--temperature") temperature = std::stof(next());
         else if (arg == "--thinking")    enable_thinking = true;

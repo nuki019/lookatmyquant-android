@@ -1,0 +1,96 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Vulkan 1.3 Hardware OpSDot (PackedVectorFormat4x8Bit) Q4_0 x Q8_0 GEMV!
+// Compiled via glslc -> spirv-dis -> patch dp4a_stub OpIMul to OpSDot -> spirv-as -> spirv-opt -O
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+struct Q8Block {
+    uvec4 lo;       // 16 x int8 (weights 0..15)
+    uvec4 hi;       // 16 x int8 (weights 16..31)
+    float scale;    // block scale
+    int   sum8;     // 8 * sum(q[0..31])
+    uint  _pad0;
+    uint  _pad1;
+};
+
+layout(set = 0, binding = 0) readonly buffer CodesBuf  { uvec4 codes4[]; };  // 16 bytes per Q4_0 block
+layout(set = 0, binding = 1) readonly buffer ScalesBuf { uint  scales[]; };  // fp16[rows, cols/32] as uint32
+layout(set = 0, binding = 2) readonly buffer DummyBuf  { float dummy[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf      { Q8Block xblk[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+float read_f16_scale(uint idx) {
+    vec2 v = unpackHalf2x16(scales[idx >> 1u]);
+    return ((idx & 1u) == 0u) ? v.x : v.y;
+}
+
+int dp4a_op(int a, int b) {
+    return a * b; // Patched to OpSDot %int %a %b PackedVectorFormat4x8Bit
+}
+
+int dp4a_block(uvec4 w, uvec4 xl, uvec4 xh) {
+    uvec4 wl = w & uvec4(0x0F0F0F0Fu);
+    uvec4 wh = (w >> 4u) & uvec4(0x0F0F0F0Fu);
+    int d = dp4a_op(int(wl.x), int(xl.x));
+    d += dp4a_op(int(wl.y), int(xl.y));
+    d += dp4a_op(int(wl.z), int(xl.z));
+    d += dp4a_op(int(wl.w), int(xl.w));
+    d += dp4a_op(int(wh.x), int(xh.x));
+    d += dp4a_op(int(wh.y), int(xh.y));
+    d += dp4a_op(int(wh.z), int(xh.z));
+    d += dp4a_op(int(wh.w), int(xh.w));
+    return d;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 4u;
+    if (row0 >= pc.rows) return;
+
+    uint last_r = pc.rows - 1u;
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, last_r);
+    uint r2 = min(row0 + 2u, last_r);
+    uint r3 = min(row0 + 3u, last_r);
+
+    uint nb = pc.cols >> 5u;
+    uint b0 = r0 * nb, b1 = r1 * nb, b2 = r2 * nb, b3 = r3 * nb;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+
+    for (uint b = lane; b < nb; b += 16u) {
+        Q8Block xb = xblk[b];
+        float sx = xb.scale;
+        int   s8 = xb.sum8;
+
+        int d0 = dp4a_block(codes4[b0 + b], xb.lo, xb.hi) - s8;
+        int d1 = dp4a_block(codes4[b1 + b], xb.lo, xb.hi) - s8;
+        int d2 = dp4a_block(codes4[b2 + b], xb.lo, xb.hi) - s8;
+        int d3 = dp4a_block(codes4[b3 + b], xb.lo, xb.hi) - s8;
+
+        acc0 += float(d0) * (read_f16_scale(b0 + b) * sx);
+        acc1 += float(d1) * (read_f16_scale(b1 + b) * sx);
+        acc2 += float(d2) * (read_f16_scale(b2 + b) * sx);
+        acc3 += float(d3) * (read_f16_scale(b3 + b) * sx);
+    }
+
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+
+    if (lane == 0u) {
+        y[r0] = acc0;
+        if (row0 + 1u < pc.rows) y[row0 + 1u] = acc1;
+        if (row0 + 2u < pc.rows) y[row0 + 2u] = acc2;
+        if (row0 + 3u < pc.rows) y[row0 + 3u] = acc3;
+    }
+}

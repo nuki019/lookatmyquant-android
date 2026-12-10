@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         )
         spLru.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item,
-            listOf("2048M", "3072M", "4096M", "1024M", "512M", "256M")
+            listOf("4096M", "6144M", "3072M", "2048M", "1024M", "512M", "256M")
         )
 
         btnDownload.setOnClickListener { toggleDownload() }

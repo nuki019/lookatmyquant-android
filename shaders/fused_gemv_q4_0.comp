@@ -1,15 +1,16 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Zero-LUT Vulkan 1.1 Q4_0 GEMV (group=32 symmetric INT4 + FP16 block scale):
-// - 64 threads/WG, 4 output rows/WG (x[] loaded ONCE and reused 4x)
-// - Zero LUT gathers, zero FWHT, zero shared-memory LUT overhead -> full GPU DRAM bandwidth!
+// 100% stride-1 coalesced Vulkan 1.1 Q4_0 GEMV for Mali-G925 & Adreno 825:
+// - Adjacent lanes read adjacent uint32 words in codes[] (stride 1 = 100% coalesced!)
+// - 4 adjacent lanes share the exact same FP16 block scale (1-cycle broadcast!)
+// - vec4 coalesced x[] loads reused across 4 output rows
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer CodesBuf  { uint codes[]; };  // uint8[rows, cols/2] as uint32
-layout(set = 0, binding = 1) readonly buffer ScalesBuf { uint scales[]; }; // fp16[rows, cols/32] as uint32 (2 fp16/uint)
+layout(set = 0, binding = 1) readonly buffer ScalesBuf { uint scales[]; }; // fp16[rows, cols/32] as uint32
 layout(set = 0, binding = 2) readonly buffer DummyBuf  { float dummy[]; };
-layout(set = 0, binding = 3) readonly buffer XBuf      { float x[]; };
+layout(set = 0, binding = 3) readonly buffer XBuf      { vec4 x4[]; };
 layout(set = 0, binding = 4) writeonly buffer YBuf     { float y[]; };
 
 layout(push_constant) uniform Push {
@@ -26,6 +27,12 @@ float read_f16_scale(uint idx) {
     return ((idx & 1u) == 0u) ? v.x : v.y;
 }
 
+float unpack_dot4(uint v, vec4 xl, vec4 xh) {
+    vec4 ql = vec4(float(v & 15u), float((v >> 8u) & 15u), float((v >> 16u) & 15u), float((v >> 24u) & 15u)) - vec4(8.0);
+    vec4 qh = vec4(float((v >> 4u) & 15u), float((v >> 12u) & 15u), float((v >> 20u) & 15u), float((v >> 28u) & 15u)) - vec4(8.0);
+    return dot(ql, xl) + dot(qh, xh);
+}
+
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint row0 = gl_WorkGroupID.x * 4u;
@@ -37,42 +44,24 @@ void main() {
     uint r2 = min(row0 + 2u, last_r);
     uint r3 = min(row0 + 3u, last_r);
 
-    uint nb = pc.cols >> 5u; // blocks of 32 weights
-    uint q_stride_w = nb << 2u; // 4 uint32 words (16 bytes) per block
-    uint b0 = r0 * q_stride_w, b1 = r1 * q_stride_w, b2 = r2 * q_stride_w, b3 = r3 * q_stride_w;
+    uint nb = pc.cols >> 5u;
+    uint n_words = pc.cols >> 3u; // cols / 8 uint32 words per row
+    uint b0 = r0 * n_words, b1 = r1 * n_words, b2 = r2 * n_words, b3 = r3 * n_words;
     uint s0 = r0 * nb, s1 = r1 * nb, s2 = r2 * nb, s3 = r3 * nb;
 
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
 
-    for (uint blk = lane; blk < nb; blk += 64u) {
-        uint xb = blk << 5u;
-        uint qoff = blk << 2u;
+    for (uint w = lane; w < n_words; w += 64u) {
+        uint blk = w >> 2u;
+        uint sub = w & 3u;
+        uint x4_idx = (blk << 3u) + sub;
+        vec4 xl = x4[x4_idx];
+        vec4 xh = x4[x4_idx + 4u];
 
-        // Load 32 floats of x once into 8 vec4 registers? Keep register pressure low: 4 words (8+8 weights per word)
-        float xlo[16], xhi[16];
-        for (uint i = 0u; i < 16u; ++i) {
-            xlo[i] = x[xb + i];
-            xhi[i] = x[xb + 16u + i];
-        }
-
-        #define Q4_ROW(B, S, ACC) { \
-            float sc = read_f16_scale((S) + blk); \
-            float bsum = 0.0; \
-            for (uint w = 0u; w < 4u; ++w) { \
-                uint v = codes[(B) + qoff + w]; \
-                uint i = w << 2u; \
-                bsum += (float(v & 15u) - 8.0) * xlo[i]           + (float((v >> 4u) & 15u) - 8.0) * xhi[i]; \
-                bsum += (float((v >> 8u) & 15u) - 8.0) * xlo[i+1] + (float((v >> 12u) & 15u) - 8.0) * xhi[i+1]; \
-                bsum += (float((v >> 16u) & 15u) - 8.0) * xlo[i+2]+ (float((v >> 20u) & 15u) - 8.0) * xhi[i+2]; \
-                bsum += (float((v >> 24u) & 15u) - 8.0) * xlo[i+3]+ (float((v >> 28u) & 15u) - 8.0) * xhi[i+3]; \
-            } \
-            ACC += bsum * sc; \
-        }
-        Q4_ROW(b0, s0, acc0);
-        Q4_ROW(b1, s1, acc1);
-        Q4_ROW(b2, s2, acc2);
-        Q4_ROW(b3, s3, acc3);
-        #undef Q4_ROW
+        acc0 += unpack_dot4(codes[b0 + w], xl, xh) * read_f16_scale(s0 + blk);
+        acc1 += unpack_dot4(codes[b1 + w], xl, xh) * read_f16_scale(s1 + blk);
+        acc2 += unpack_dot4(codes[b2 + w], xl, xh) * read_f16_scale(s2 + blk);
+        acc3 += unpack_dot4(codes[b3 + w], xl, xh) * read_f16_scale(s3 + blk);
     }
 
     acc0 = subgroupAdd(acc0);

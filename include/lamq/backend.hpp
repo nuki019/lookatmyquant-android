@@ -71,6 +71,13 @@ public:
                                uint32_t dim, float eps, bool use_silu = false) = 0;
 };
 
+struct Q8Vec {
+    std::vector<int8_t>  q;     // [cols]
+    std::vector<float>   s;     // [cols / 32]
+    std::vector<int32_t> sum8;  // [cols / 32] = 8 * sum(q[b*32..b*32+31]) for zero-sub Q4_0 sdot
+    uint32_t cols = 0;
+};
+
 class CpuNeonBackend : public IComputeBackend {
 public:
     const char* name() const override {
@@ -90,6 +97,12 @@ public:
 
     // Raw fused dequant-GEMV without input/output RHT or LoRA (also used as fallback by VulkanBackend)
     void fused_gemv_raw(const PackedMatrixView& W, const float* xr, float* y);
+
+    // Pre-quantized Q8_0 activation helpers (avoids redundant per-matrix quantization in MoE/GDN/QSA)
+    static void quantize_q8_0(const float* x, uint32_t cols, Q8Vec& out);
+    void q4_0_gemv_prequant(const PackedMatrixView& W, const Q8Vec& qx, float* y, bool allow_omp = true);
+    void q8_0_gemv_prequant(const int8_t* wq, const float* ws, uint32_t rows, uint32_t cols,
+                            const Q8Vec& qx, float* y, bool allow_omp = true);
 };
 
 class VulkanBackend : public IComputeBackend {

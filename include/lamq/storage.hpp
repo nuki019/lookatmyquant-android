@@ -89,6 +89,7 @@ private:
         std::list<Key>::iterator lru_it;
     };
     std::unordered_map<Key, CacheItem> cache_;
+    std::unordered_map<size_t, std::vector<std::unique_ptr<uint8_t[]>>> free_bufs_;
     mutable std::mutex mu_;
 
     static Key make_key(int layer, int expert) {

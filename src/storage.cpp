@@ -72,6 +72,9 @@ bool ColdExpertLRUStore::has_cold_expert(int layer_idx, int expert_id) const {
 
 std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int expert_id) {
     const Key key = make_key(layer_idx, expert_id);
+    std::unique_ptr<uint8_t[]> buf;
+    const auto& ls = layers_.at(layer_idx);
+    const auto& entry = ls->entries.at(expert_id);
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = cache_.find(key);
@@ -80,16 +83,18 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
             ++hits_;
             return it->second.blob;
         }
+        auto fit = free_bufs_.find(entry.nbytes);
+        if (fit != free_bufs_.end() && !fit->second.empty()) {
+            buf = std::move(fit->second.back());
+            fit->second.pop_back();
+        }
     }
-
-    const auto& ls = layers_.at(layer_idx);
-    const auto& entry = ls->entries.at(expert_id);
 
     auto blob = std::make_shared<ColdExpertBlob>();
     blob->gu_fmt = entry.gu_fmt;
     blob->dn_fmt = entry.dn_fmt;
     blob->entry = &entry;
-    blob->raw.reset(new uint8_t[entry.nbytes]); // uninitialized: avoids 1MB memset before pread!
+    blob->raw = buf ? std::move(buf) : std::unique_ptr<uint8_t[]>(new uint8_t[entry.nbytes]);
     blob->raw_size = entry.nbytes;
     ls->file.pread_exact(blob->raw.get(), entry.nbytes, entry.file_offset);
 
@@ -109,6 +114,13 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
                     auto vit = cache_.find(victim);
                     if (vit != cache_.end()) {
                         current_bytes_ -= vit->second.blob->raw_size;
+                        if (vit->second.blob.use_count() == 1) {
+                            auto* mut_blob = const_cast<ColdExpertBlob*>(vit->second.blob.get());
+                            auto& pool = free_bufs_[mut_blob->raw_size];
+                            if (pool.size() < 16) {
+                                pool.push_back(std::move(mut_blob->raw));
+                            }
+                        }
                         cache_.erase(vit);
                     }
                 }

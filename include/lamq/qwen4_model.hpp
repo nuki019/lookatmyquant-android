@@ -72,6 +72,7 @@ struct LoadOptions {
     std::string shader_dir = "./shaders";
     size_t cold_lru_mb = 256;
     uint32_t max_context = 4096;
+    uint32_t top_k_override = 0;         // 0 = model default (8); 4 or 6 = Turbo MoE mode
     bool kv_q8 = true;                   // Quantize QSA KV cache to int8 to save mobile RAM
 };
 
@@ -173,6 +174,8 @@ struct LayerWeights {
 
     // MoE weights
     std::vector<float> router_w;          // [256, 2048] (active mode)
+    std::vector<int8_t> router_q8;        // [256, 2048] Q8_0 quantized router (4x less DRAM!)
+    std::vector<float>  router_q8_sc;     // [256, 64] block-32 scales for router_q8
     std::vector<float> shared_gate_w;     // [2048]
     PackedLinear shared_gate_proj;        // [512, 2048]
     PackedLinear shared_up_proj;          // [512, 2048]
