@@ -292,6 +292,9 @@ public:
     const PLETableReader& ple_reader() const { return ple_reader_; }
     const std::vector<std::string>& available_router_modes() const { return router_modes_; }
     const TokenProfile& profile() const { return prof_; }
+    void reset_profile() { prof_.reset(); }
+    uint32_t seq_pos() const { return state_.pos; }
+    uint32_t max_context() const { return opts_.max_context; }
 
 private:
     Qwen4Config cfg_;

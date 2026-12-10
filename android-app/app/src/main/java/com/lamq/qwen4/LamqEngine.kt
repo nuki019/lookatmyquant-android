@@ -30,6 +30,7 @@ object LamqEngine {
     ): String
 
     external fun nativeStop()
+    external fun nativeResetChat()
     external fun nativeUnload()
 
     /**

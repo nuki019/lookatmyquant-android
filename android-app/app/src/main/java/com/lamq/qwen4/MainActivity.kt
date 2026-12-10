@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cbMirror: CheckBox
     private lateinit var btnDownload: MaterialButton
     private lateinit var btnLoad: MaterialButton
+    private lateinit var btnResetChat: MaterialButton
     private lateinit var pbDownload: ProgressBar
     private lateinit var tvDownloadInfo: TextView
     private lateinit var cbUseLocalPath: CheckBox
@@ -65,6 +66,7 @@ class MainActivity : AppCompatActivity() {
         cbMirror = findViewById(R.id.cbMirror)
         btnDownload = findViewById(R.id.btnDownload)
         btnLoad = findViewById(R.id.btnLoad)
+        btnResetChat = findViewById(R.id.btnResetChat)
         pbDownload = findViewById(R.id.pbDownload)
         tvDownloadInfo = findViewById(R.id.tvDownloadInfo)
         cbUseLocalPath = findViewById(R.id.cbUseLocalPath)
@@ -102,6 +104,20 @@ class MainActivity : AppCompatActivity() {
 
         btnDownload.setOnClickListener { toggleDownload() }
         btnLoad.setOnClickListener { toggleLoadModel() }
+        btnResetChat.setOnClickListener {
+            if (genJob?.isActive == true) {
+                LamqEngine.nativeStop()
+                genJob?.cancel()
+                btnSend.text = "发送"
+            }
+            scope.launch(Dispatchers.IO) {
+                LamqEngine.nativeResetChat()
+                withContext(Dispatchers.Main) {
+                    tvChat.text = "[系统] 已开启新对话（上下文记忆已清空）。"
+                    tvStats.text = "新对话 | Ctx 0/4096"
+                }
+            }
+        }
         btnSend.setOnClickListener { handleSendOrStop() }
         btnStoragePerm.setOnClickListener { requestAllFilesPermission() }
         updateStoragePermButton()
@@ -308,7 +324,7 @@ class MainActivity : AppCompatActivity() {
 
             val stats = withContext(Dispatchers.IO) {
                 LamqEngine.nativeGenerate(
-                    prompt, 256, 0.35f, thinking,
+                    prompt, 2048, 0.35f, thinking,
                     object : TokenCallback {
                         override fun onTokenBytes(bytes: ByteArray) {
                             val now = System.currentTimeMillis()

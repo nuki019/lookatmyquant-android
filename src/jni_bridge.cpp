@@ -16,6 +16,9 @@ std::mutex g_model_mu;
 std::unique_ptr<lamq::Qwen4Model> g_model;
 std::unique_ptr<lamq::Qwen4Tokenizer> g_tok;
 std::atomic<bool> g_stop_flag{false};
+bool g_in_conversation = false;
+int64_t g_pending_tail_tok = -1;
+std::vector<int64_t> g_history_tokens;
 
 std::string jstr_to_std(JNIEnv* env, jstring js) {
     if (!js) return "";
@@ -65,6 +68,9 @@ Java_com_lamq_qwen4_LamqEngine_nativeLoadModel(
         ss << "OK|" << model->backend().name() << "|" << std::fixed << std::setprecision(2) << secs << "s";
         g_model = std::move(model);
         g_tok   = std::move(tok);
+        g_in_conversation = false;
+        g_pending_tail_tok = -1;
+        g_history_tokens.clear();
         return env->NewStringUTF(ss.str().c_str());
     } catch (const std::exception& ex) {
         std::string msg = std::string("ERR: ") + ex.what();
@@ -86,11 +92,39 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
     g_stop_flag.store(false);
     try {
         std::string prompt = jstr_to_std(env, jPrompt);
-        g_model->reset_state();
-        auto prompt_ids = g_tok->encode_chat_prompt(prompt, enableThinking == JNI_TRUE);
-        if (prompt_ids.empty()) {
+        auto turn_ids = g_tok->encode_chat_prompt(prompt, enableThinking == JNI_TRUE);
+        if (turn_ids.empty()) {
             return env->NewStringUTF("ERR: Empty prompt tokens");
         }
+
+        // Incremental multi-turn KV + GDN state reuse!
+        std::vector<int64_t> prompt_ids;
+        bool ctx_reset = false;
+        if (g_in_conversation) {
+            if (g_pending_tail_tok >= 0) {
+                prompt_ids.push_back(g_pending_tail_tok);
+            }
+            if (g_tok->im_end_id() >= 0) {
+                prompt_ids.push_back(g_tok->im_end_id());
+            }
+            auto nl = g_tok->encode("\n");
+            prompt_ids.insert(prompt_ids.end(), nl.begin(), nl.end());
+            prompt_ids.insert(prompt_ids.end(), turn_ids.begin(), turn_ids.end());
+
+            // Auto-reset cleanly if approaching max_context so KV cache never overflows
+            if (g_model->seq_pos() + prompt_ids.size() + 64 >= g_model->max_context()) {
+                g_model->reset_state();
+                g_history_tokens.clear();
+                prompt_ids = std::move(turn_ids);
+                ctx_reset = true;
+            }
+        } else {
+            g_model->reset_state();
+            g_history_tokens.clear();
+            prompt_ids = std::move(turn_ids);
+        }
+        g_pending_tail_tok = -1;
+        g_model->reset_profile();
 
         jclass cb_cls = callback ? env->GetObjectClass(callback) : nullptr;
         jmethodID on_token_bytes = cb_cls ? env->GetMethodID(cb_cls, "onTokenBytes", "([B)V") : nullptr;
@@ -102,12 +136,17 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
         auto tp1 = std::chrono::steady_clock::now();
         double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
+        g_in_conversation = true;
+        g_history_tokens.insert(g_history_tokens.end(), prompt_ids.begin(), prompt_ids.end());
+
+        const int remaining_ctx = std::max<int>(1, static_cast<int>(g_model->max_context() - g_model->seq_pos()) - 8);
+        const int eff_max_tokens = std::min<int>(maxTokens > 0 ? maxTokens : 2048, remaining_ctx);
+
         auto td0 = std::chrono::steady_clock::now();
         int generated = 0;
         int spec_accepted = 0;
-        std::vector<int64_t> all_tokens = prompt_ids;
         std::vector<int64_t> recent_tokens;
-        recent_tokens.reserve(static_cast<size_t>(maxTokens));
+        recent_tokens.reserve(static_cast<size_t>(eff_max_tokens));
         std::vector<int64_t> draft, batch_ids;
         std::vector<float> batch_logits;
         lamq::RuntimeState snap;
@@ -131,16 +170,19 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
         };
 
         int64_t next_id = g_model->sample_next_token(temperature, 0.9f, &recent_tokens, 1.12f);
-        while (generated < maxTokens && !g_stop_flag.load()) {
+        while (generated < eff_max_tokens && !g_stop_flag.load()) {
             if (is_eos(next_id)) { ++generated; break; }
             emit_piece(next_id);
-            all_tokens.push_back(next_id);
+            g_history_tokens.push_back(next_id);
             recent_tokens.push_back(next_id);
             ++generated;
-            if (generated >= maxTokens || g_stop_flag.load()) break;
+            if (generated >= eff_max_tokens || g_stop_flag.load()) {
+                g_pending_tail_tok = next_id;
+                break;
+            }
 
             if (use_spec) {
-                lamq::Qwen4Model::propose_ngram_draft(all_tokens, draft, std::min(3, maxTokens - generated));
+                lamq::Qwen4Model::propose_ngram_draft(g_history_tokens, draft, std::min(3, eff_max_tokens - generated));
             } else {
                 draft.clear();
             }
@@ -163,19 +205,27 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
                     verified = lamq::Qwen4Model::verify_draft_token(
                         batch_logits.data() + k * V, V, draft[k], temperature, 0.9f, &recent_tokens, 1.12f, ok);
                     if (ok) {
+                        if (is_eos(verified)) { ++generated; hit_eos = true; break; }
                         ++accepted;
                         ++spec_accepted;
-                        if (is_eos(verified)) { ++generated; hit_eos = true; break; }
                         emit_piece(verified);
-                        all_tokens.push_back(verified);
+                        g_history_tokens.push_back(verified);
                         recent_tokens.push_back(verified);
                         ++generated;
-                        if (generated >= maxTokens || g_stop_flag.load()) break;
+                        if (generated >= eff_max_tokens || g_stop_flag.load()) break;
                     } else {
                         break;
                     }
                 }
-                if (hit_eos || generated >= maxTokens || g_stop_flag.load()) break;
+                if (hit_eos || generated >= eff_max_tokens || g_stop_flag.load()) {
+                    if (accepted < static_cast<int>(draft.size())) {
+                        g_model->restore_state(snap);
+                        if (accepted > 0) {
+                            g_model->forward_tokens_batch(batch_ids.data() + 1, static_cast<uint32_t>(accepted));
+                        }
+                    }
+                    break;
+                }
 
                 if (accepted == static_cast<int>(draft.size())) {
                     next_id = lamq::Qwen4Model::sample_from_logits(
@@ -198,7 +248,9 @@ Java_com_lamq_qwen4_LamqEngine_nativeGenerate(
         double inv_t = pr.tokens > 0 ? (1.0 / static_cast<double>(pr.tokens)) : 0.0;
         std::ostringstream ss;
         ss << std::fixed << std::setprecision(1)
-           << "Pre " << prefill_tps << " | Dec " << decode_tps << " tok/s"
+           << "Ctx " << g_model->seq_pos() << "/" << g_model->max_context()
+           << (ctx_reset ? "(已重置)" : "")
+           << " | Pre " << prefill_tps << " | Dec " << decode_tps << " tok/s"
            << (spec_accepted > 0 ? (" (Spec+" + std::to_string(spec_accepted) + ")") : "")
            << " | HC:" << (pr.hc_ms * inv_t) << " GDN:" << (pr.gdn_ms * inv_t)
            << " MoE:" << ((pr.moe_ms - pr.io_ms) * inv_t)
@@ -216,11 +268,23 @@ Java_com_lamq_qwen4_LamqEngine_nativeStop(JNIEnv* /*env*/, jobject /*thiz*/) {
 }
 
 JNIEXPORT void JNICALL
+Java_com_lamq_qwen4_LamqEngine_nativeResetChat(JNIEnv* /*env*/, jobject /*thiz*/) {
+    std::lock_guard<std::mutex> lk(g_model_mu);
+    if (g_model) g_model->reset_state();
+    g_in_conversation = false;
+    g_pending_tail_tok = -1;
+    g_history_tokens.clear();
+}
+
+JNIEXPORT void JNICALL
 Java_com_lamq_qwen4_LamqEngine_nativeUnload(JNIEnv* /*env*/, jobject /*thiz*/) {
     std::lock_guard<std::mutex> lk(g_model_mu);
     g_stop_flag.store(true);
     g_model.reset();
     g_tok.reset();
+    g_in_conversation = false;
+    g_pending_tail_tok = -1;
+    g_history_tokens.clear();
 }
 
 } // extern "C"
