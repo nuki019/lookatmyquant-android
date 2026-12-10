@@ -129,6 +129,16 @@ void RandomAccessFile::pread_exact(void* dst, size_t nbytes, uint64_t offset) co
 #endif
 }
 
+void RandomAccessFile::advise_dontneed(uint64_t offset, size_t nbytes) const {
+#if !defined(_WIN32) && defined(POSIX_FADV_DONTNEED)
+    if (fd_ >= 0 && nbytes > 0) {
+        ::posix_fadvise(fd_, static_cast<off_t>(offset), static_cast<off_t>(nbytes), POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)offset; (void)nbytes;
+#endif
+}
+
 // ---------------- SafetensorsFile ----------------
 
 SafetensorsFile::~SafetensorsFile() { close(); }

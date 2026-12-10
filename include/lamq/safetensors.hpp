@@ -45,6 +45,8 @@ public:
 
     // Thread-safe exact positional read
     void pread_exact(void* dst, size_t nbytes, uint64_t offset) const;
+    // Drop OS page cache for a range we already copied into our own LRU (prevents double-caching & hot-mmap eviction!)
+    void advise_dontneed(uint64_t offset, size_t nbytes) const;
 
 private:
     int fd_ = -1;

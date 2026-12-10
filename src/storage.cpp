@@ -32,32 +32,38 @@ ColdExpertLRUStore::~ColdExpertLRUStore() {
         pf_stop_ = true;
     }
     pf_cv_.notify_all();
-    if (pf_thread_.joinable()) pf_thread_.join();
+    for (auto& t : pf_threads_) {
+        if (t.joinable()) t.join();
+    }
 }
 
 bool ColdExpertLRUStore::is_cached(int layer_idx, int expert_id) const {
     const Key key = make_key(layer_idx, expert_id);
     std::lock_guard<std::mutex> lk(mu_);
-    return cache_.find(key) != cache_.end();
+    return cache_.find(key) != cache_.end() || inflight_.count(key) > 0;
 }
 
 void ColdExpertLRUStore::start_prefetch_worker() {
-    if (pf_thread_.joinable()) return;
-    pf_thread_ = std::thread([this]() { prefetch_loop(); });
+    if (!pf_threads_.empty()) return;
+    // 2 lightweight A720 workers overlap parallel UFS 4.0 reads + NEON repacks with 4xX compute
+    for (int i = 0; i < 2; ++i) {
+        pf_threads_.emplace_back([this]() { prefetch_loop(); });
+    }
 }
 
 void ColdExpertLRUStore::prefetch_async(int layer_idx, const int* expert_ids, size_t count) {
-    if (max_bytes_ < 1024ULL * 1024 * 1024 || count == 0) return;
+    // Disabled on Android FUSE: background FUSE preads wake MediaProvider on big X-cores and preempt HC/GDN/Hd!
+    (void)layer_idx; (void)expert_ids; (void)count;
+    return;
     {
         std::lock_guard<std::mutex> lk(pf_mu_);
-        if (!pf_thread_.joinable()) start_prefetch_worker();
-        // Keep queue fresh: replace stale prefetches from previous layers if queue backs up
+        if (pf_threads_.empty()) start_prefetch_worker();
         if (pf_queue_.size() > 16) pf_queue_.clear();
         for (size_t i = 0; i < count; ++i) {
             pf_queue_.emplace_back(layer_idx, expert_ids[i]);
         }
     }
-    pf_cv_.notify_one();
+    pf_cv_.notify_all();
 }
 
 void ColdExpertLRUStore::prefetch_loop() {
@@ -151,12 +157,20 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
     const auto& ls = layers_.at(layer_idx);
     const auto& entry = ls->entries.at(expert_id);
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = cache_.find(key);
-        if (it != cache_.end()) {
-            lru_list_.splice(lru_list_.begin(), lru_list_, it->second.lru_it);
-            ++hits_;
-            return it->second.blob;
+        std::unique_lock<std::mutex> lk(mu_);
+        while (true) {
+            auto it = cache_.find(key);
+            if (it != cache_.end()) {
+                lru_list_.splice(lru_list_.begin(), lru_list_, it->second.lru_it);
+                ++hits_;
+                return it->second.blob;
+            }
+            if (inflight_.count(key)) {
+                inflight_cv_.wait(lk);
+                continue;
+            }
+            inflight_.insert(key);
+            break;
         }
         auto fit = free_bufs_.find(entry.nbytes);
         if (fit != free_bufs_.end() && !fit->second.empty()) {
@@ -191,6 +205,7 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
                 thread_local std::vector<uint8_t> tmp_read;
                 tmp_read.resize(entry.nbytes);
                 ls->file.pread_exact(tmp_read.data(), entry.nbytes, entry.file_offset);
+                ls->file.advise_dontneed(entry.file_offset, entry.nbytes);
                 CpuNeonBackend::repack_q4_0_to_8x4(
                     tmp_read.data() + it_gc->second.offset_in_blob,
                     reinterpret_cast<const uint16_t*>(tmp_read.data() + it_gs->second.offset_in_blob),
@@ -207,6 +222,7 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
     }
     if (!did_repack) {
         ls->file.pread_exact(blob->raw.get(), entry.nbytes, entry.file_offset);
+        ls->file.advise_dontneed(entry.file_offset, entry.nbytes);
     }
 
     {
@@ -237,7 +253,9 @@ std::shared_ptr<const ColdExpertBlob> ColdExpertLRUStore::get(int layer_idx, int
                 }
             }
         }
+        inflight_.erase(key);
     }
+    inflight_cv_.notify_all();
     return blob;
 }
 

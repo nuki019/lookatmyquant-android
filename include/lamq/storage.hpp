@@ -13,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lamq {
@@ -101,14 +102,16 @@ private:
     };
     std::unordered_map<Key, CacheItem> cache_;
     std::unordered_map<size_t, std::vector<std::unique_ptr<uint8_t[]>>> free_bufs_;
+    std::unordered_set<Key> inflight_;
+    std::condition_variable inflight_cv_;
     mutable std::mutex mu_;
 
-    // Lightweight background prefetcher pinned to efficiency cores (zero contention with big X-cores!)
+    // Lightweight background prefetchers pinned to efficiency cores (zero contention with big X-cores!)
     std::mutex pf_mu_;
     std::condition_variable pf_cv_;
     std::deque<std::pair<int, int>> pf_queue_;
     bool pf_stop_ = false;
-    std::thread pf_thread_;
+    std::vector<std::thread> pf_threads_;
     void start_prefetch_worker();
     void prefetch_loop();
 
